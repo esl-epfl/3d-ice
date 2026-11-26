@@ -54,7 +54,7 @@ CLIBS = $(3DICE_LIB_A) $(SLU_LIBS) -lm -ldl
 
 -include 3D-ICE-Emulator.d
 
-3D-ICE-Emulator: 3D-ICE-Emulator.o $(3DICE_LIB_A)
+3D-ICE-Emulator: 3D-ICE-Emulator.o $(3DICE_LIB_A) $(SLU_ARCHIVE)
 	$(CC) $(CFLAGS)  $< $(CLIBS) -o $@
 
 -include 3D-ICE-Client.d
@@ -64,7 +64,7 @@ CLIBS = $(3DICE_LIB_A) $(SLU_LIBS) -lm -ldl
 
 -include 3D-ICE-Server.d
 
-3D-ICE-Server: 3D-ICE-Server.o $(3DICE_LIB_A)
+3D-ICE-Server: 3D-ICE-Server.o $(3DICE_LIB_A) $(SLU_ARCHIVE)
 	$(CC) $(CFLAGS) $< $(CLIBS) -o $@
 
 LDFLAGS = -Wl,-rpath,$(SYSTEMC_LIB)
