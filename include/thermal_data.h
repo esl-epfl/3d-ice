@@ -101,6 +101,14 @@ extern "C"
         /*! SuperLU vector B (wrapper around the Temperatures array) */
 
         SuperMatrix SLUMatrix_B ;
+
+        /*! Capacity of each cell divided by the step time (transient only) */
+
+        double *CapacityRates ;
+
+        /*! Step time used to compute \a CapacityRates */
+
+        Time_t RatesStepTime ;
     } ;
 
 
@@ -188,6 +196,26 @@ extern "C"
         Dimensions_t* dimensions
     );
 
+    /*! First part of \a thermal_data_build : initial temperatures, thermal grid
+     *  and power grid, without the system matrix
+     *
+     * \param tdata      the address of the ThermalData to fill
+     * \param list       the list of stack element (bottom first)
+     * \param dimensions the dimensions of the IC
+     * \param analysis   the address of the Analysis structure
+     *
+     * \return \c TDICE_FAILURE if the memory allocation fails
+     * \return \c TDICE_SUCCESS otherwise
+     */
+
+    Error_t thermal_data_prepare
+    (
+        ThermalData_t      *tdata,
+        StackElementList_t *list,
+        Dimensions_t       *dimensions,
+        Analysis_t         *analysis
+    ) ;
+
     /*! Allocs and initialize memory and prepares the LU factorization
      *
      * \param tdata       the address of the ThermalData to fill
@@ -208,6 +236,42 @@ extern "C"
         Dimensions_t       *dimensions,
         Analysis_t         *analysis,
         MaterialList_t     *materials
+    ) ;
+
+    /*! First part of \a thermal_data_build : everything but the factorization of
+     *  the system matrix. The parameters are the same
+     *
+     * \return \c TDICE_FAILURE if the memory allocation fails
+     * \return \c TDICE_SUCCESS otherwise
+     */
+
+    Error_t thermal_data_assemble
+    (
+        ThermalData_t      *tdata,
+        StackElementList_t *list,
+        Dimensions_t       *dimensions,
+        Analysis_t         *analysis,
+        MaterialList_t     *materials
+    ) ;
+
+    /*! Last part of \a thermal_data_build : factorizes the matrix, that is filled
+     *  if it does not exist yet
+     *
+     * \param tdata      the address of the ThermalData, after
+     *                   \a thermal_data_prepare or \a thermal_data_assemble
+     * \param dimensions the dimensions of the IC
+     * \param analysis   the address of the Analysis structure
+     *
+     * \return \c TDICE_FAILURE if the memory allocation fails or the system
+     *              matrix cannot be factorized
+     * \return \c TDICE_SUCCESS otherwise
+     */
+
+    Error_t thermal_data_factorize
+    (
+        ThermalData_t *tdata,
+        Dimensions_t  *dimensions,
+        Analysis_t    *analysis
     ) ;
 
     /*! Set the number of cores for non-uniform and superlu_mt
@@ -243,6 +307,15 @@ extern "C"
     void reset_thermal_state (ThermalData_t *tdata, Analysis_t *analysis) ;
 
 
+
+    /*! Simulates a time step with the sources of the last one
+     *
+     *  Unlike \a emulate_step it does not read new power values
+     */
+
+    SimResult_t advance_step
+
+        (ThermalData_t *tdata, Dimensions_t *dimensions, Analysis_t *analysis) ;
 
     /*! Simulates a time step
      *
@@ -313,6 +386,19 @@ extern "C"
         Dimensions_t   *dimensions,
         Analysis_t     *analysis
     ) ;
+
+
+
+    /*! Last part of \a emulate_steady : solution for the current sources
+     *
+     * \param tdata      the address of the ThermalData, with the sources
+     * \param dimensions the dimensions of the IC
+     *
+     * \return \c TDICE_SOLVER_ERROR if the solver reports an error
+     * \return \c TDICE_END_OF_SIMULATION otherwise
+     */
+
+    SimResult_t solve_steady_state (ThermalData_t *tdata, Dimensions_t *dimensions) ;
 
 
 

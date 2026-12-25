@@ -19,3 +19,7 @@ heatsink_plugin/heatsinks/cuplex_kryos_21606/.dummy
 heatsink_plugin/heatsinks/cuplex_kryos_21606/Cuplex.Cuplex21606_ConstantFlowRate_Interface3DICE/
 heatsink_plugin/heatsinks/cuplex_kryos_21606/Cuplex.Cuplex21606_VariableFlowRate_Interface3DICE/
 .vscode/
+superlu_mt-4.0.0/
+test/CompareSystemMatrix
+test/CompareTemperatures
+test/GenerateSystemMatrix

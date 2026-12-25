@@ -75,6 +75,8 @@
                   $(3DICE_SOURCES)/die.c                      \
                   $(3DICE_SOURCES)/die_list.c                 \
                   $(3DICE_SOURCES)/dimensions.c               \
+                  $(3DICE_SOURCES)/direct_solver.c            \
+                  $(3DICE_SOURCES)/equilibrium_solver.c       \
                   $(3DICE_SOURCES)/floorplan_element.c        \
                   $(3DICE_SOURCES)/floorplan_element_list.c   \
                   $(3DICE_SOURCES)/floorplan_file_parser.c    \
@@ -92,12 +94,15 @@
                   $(3DICE_SOURCES)/material_list.c            \
                   $(3DICE_SOURCES)/material_element.c         \
                   $(3DICE_SOURCES)/material_element_list.c    \
+                  $(3DICE_SOURCES)/modal_stepper.c            \
                   $(3DICE_SOURCES)/network_message.c          \
                   $(3DICE_SOURCES)/network_socket.c           \
                   $(3DICE_SOURCES)/nonuniform_spatial_index.c \
+                  $(3DICE_SOURCES)/observer.c                 \
                   $(3DICE_SOURCES)/output.c                   \
                   $(3DICE_SOURCES)/power_grid.c               \
                   $(3DICE_SOURCES)/powers_queue.c             \
+                  $(3DICE_SOURCES)/spectral_solver.c          \
                   $(3DICE_SOURCES)/stack_description.c        \
                   $(3DICE_SOURCES)/stack_element.c            \
                   $(3DICE_SOURCES)/stack_element_list.c       \

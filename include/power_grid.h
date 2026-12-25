@@ -189,6 +189,23 @@ extern "C"
         Dimensions_t       *dimensions
     ) ;
 
+    /*! Fills the capacity of all the cells
+     *
+     * It is needed only if the temperatures of all the cells are simulated
+     *
+     * \param pgrid      pointer to the power grid, already filled
+     * \param tgrid      pointer to the thermal grid
+     * \param dimensions pointer to the structure containing the dimensions
+     *                   of the IC
+     */
+
+    void power_grid_fill_capacities
+    (
+        PowerGrid_t        *pgrid,
+        ThermalGrid_t      *tgrid,
+        Dimensions_t       *dimensions
+    ) ;
+
 
 
     /*! Update the source vector
