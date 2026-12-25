@@ -64,6 +64,13 @@ void system_matrix_init (SystemMatrix_t* sysmatrix)
     sysmatrix->Solver      = NULL ;
     sysmatrix->ExpectedSolutions = 1 ;
 
+    sysmatrix->Spectral    = NULL ;
+    sysmatrix->Propagator  = NULL ;
+    sysmatrix->PropagatorSteps = 0u ;
+    sysmatrix->GridLayers  = 0u ;
+    sysmatrix->GridRows    = 0u ;
+    sysmatrix->GridColumns = 0u ;
+
     sysmatrix->SLU_MT_Gstat.panel_histo = NULL ;
     sysmatrix->SLU_MT_Gstat.utime       = NULL ;
     sysmatrix->SLU_MT_Gstat.ops         = NULL ;
@@ -471,6 +478,13 @@ void fill_system_matrix_coordinates
             xyz [index][2] = index / columns / rows ;
         }
 
+        if (cells == size)
+        {
+            sysmatrix->GridLayers  = get_number_of_layers (dimensions) ;
+            sysmatrix->GridRows    = rows ;
+            sysmatrix->GridColumns = columns ;
+        }
+
         HeatSink_t *sink = thermal_grid->TopHeatSink ;
 
         if (sink != NULL && sink->SinkModel == TDICE_HEATSINK_TOP_PLUGGABLE)
@@ -554,10 +568,8 @@ static const LUIndex_t *minimum_degree_order (void *context)
 
 /******************************************************************************/
 
-Error_t do_factorization (SystemMatrix_t *sysmatrix)
+static Error_t general_factorization (SystemMatrix_t *sysmatrix, const char *solver)
 {
-    const char *solver = getenv ("TDICE_SOLVER") ;
-
     // Once SuperLU has been used (fact is FACTORED) there is no way back
 
     if (   sysmatrix->Coordinates != NULL
@@ -586,10 +598,73 @@ Error_t do_factorization (SystemMatrix_t *sysmatrix)
 
 /******************************************************************************/
 
+Error_t do_factorization (SystemMatrix_t *sysmatrix)
+{
+    const char *solver = getenv ("TDICE_SOLVER") ;
+
+    spectral_solver_destroy (sysmatrix->Spectral) ;
+    spectral_solver_destroy (sysmatrix->Propagator) ;
+    sysmatrix->Spectral        = NULL ;
+    sysmatrix->Propagator      = NULL ;
+    sysmatrix->PropagatorSteps = 0u ;
+
+    if (   sysmatrix->GridLayers > 0u
+        && sysmatrix->SLU_Options.fact == DOFACT
+        && (solver == NULL || strcmp (solver, "spectral") == 0))
+    {
+        sysmatrix->Spectral = spectral_solver_create
+
+            (sysmatrix->GridLayers, sysmatrix->GridRows, sysmatrix->GridColumns,
+             sysmatrix->ColumnPointers, sysmatrix->RowIndices, sysmatrix->Values,
+             sysmatrix->ExpectedSolutions) ;
+
+        if (sysmatrix->Spectral != NULL)    return TDICE_SUCCESS ;
+    }
+
+    return general_factorization (sysmatrix, solver) ;
+}
+
+/******************************************************************************/
+
+Error_t advance_slot
+(
+    SystemMatrix_t *sysmatrix,
+    const double   *sources,
+    const double   *rates,
+    double         *temperatures,
+    Quantity_t      steps
+)
+{
+    if (sysmatrix->Spectral == NULL)    return TDICE_FAILURE ;
+
+    if (sysmatrix->PropagatorSteps != steps)
+    {
+        spectral_solver_destroy (sysmatrix->Propagator) ;
+
+        sysmatrix->Propagator = spectral_propagator_create
+
+            (sysmatrix->GridLayers, sysmatrix->GridRows, sysmatrix->GridColumns,
+             sysmatrix->ColumnPointers, sysmatrix->RowIndices, sysmatrix->Values,
+             rates, (int) steps) ;
+
+        sysmatrix->PropagatorSteps = steps ;
+    }
+
+    if (sysmatrix->Propagator == NULL)    return TDICE_FAILURE ;
+
+    return spectral_propagator_advance
+
+        (sysmatrix->Propagator, sources, rates, temperatures) ;
+}
+
+/******************************************************************************/
+
 void system_matrix_destroy (SystemMatrix_t *sysmatrix)
 {
     free (sysmatrix->Coordinates) ;
     direct_solver_destroy (sysmatrix->Solver) ;
+    spectral_solver_destroy (sysmatrix->Spectral) ;
+    spectral_solver_destroy (sysmatrix->Propagator) ;
 
     free (sysmatrix->ColumnPointers) ;
     free (sysmatrix->RowIndices) ;
@@ -2459,6 +2534,22 @@ void fill_system_matrix
 
 Error_t solve_sparse_linear_system (SystemMatrix_t *sysmatrix, SuperMatrix *b)
 {
+    if (sysmatrix->Spectral != NULL)
+    {
+        double *vector = (double *) ((DNformat *) b->Store)->nzval ;
+
+        if (spectral_solver_solve (sysmatrix->Spectral, vector) == TDICE_SUCCESS)
+
+            return TDICE_SUCCESS ;
+
+        spectral_solver_destroy (sysmatrix->Spectral) ;
+        sysmatrix->Spectral = NULL ;
+
+        if (general_factorization (sysmatrix, NULL) != TDICE_SUCCESS)
+
+            return TDICE_FAILURE ;
+    }
+
     if (sysmatrix->Solver != NULL)
     {
         double *vector = (double *) ((DNformat *) b->Store)->nzval ;

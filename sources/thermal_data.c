@@ -71,6 +71,9 @@ void thermal_data_init (ThermalData_t *tdata)
     system_matrix_init (&tdata->SM_A) ;
 
     tdata->SLUMatrix_B.Store = NULL ;
+
+    tdata->CapacityRates = NULL ;
+    tdata->RatesStepTime = (Time_t) 0.0 ;
 }
 
 /******************************************************************************/
@@ -1470,6 +1473,7 @@ Error_t set_parallel_cores (Quantity_t num)
 void thermal_data_destroy (ThermalData_t *tdata)
 {
     free (tdata->Temperatures) ;
+    free (tdata->CapacityRates) ;
 
     thermal_grid_destroy (&tdata->ThermalGrid) ;
     power_grid_destroy   (&tdata->PowerGrid) ;
@@ -1490,86 +1494,56 @@ void reset_thermal_state (ThermalData_t *tdata, Analysis_t *analysis)
 
 /******************************************************************************/
 
-static void fill_system_vector
-(
-    Dimensions_t  *dimensions,
-    HeatSink_t    *topSink,
-    double        *vector,
-    Source_t      *sources,
-    Capacity_t    *capacities,
-    Temperature_t *temperatures,
-    Time_t         step_time
-)
+/* Computes capacity / step time. The division is done only once since the step
+ * time does not change. */
+
+static Error_t update_capacity_rates (ThermalData_t *tdata, Time_t step_time)
 {
+    if (tdata->CapacityRates != NULL && tdata->RatesStepTime == step_time)
+
+        return TDICE_SUCCESS ;
+
+    if (tdata->CapacityRates == NULL)
+
+        tdata->CapacityRates = (double *) malloc (sizeof (double) * tdata->Size) ;
+
+    if (tdata->CapacityRates == NULL)    return TDICE_FAILURE ;
+
+    for (CellIndex_t i = 0u ; i < tdata->Size ; i++)
+
+        tdata->CapacityRates [i] = tdata->PowerGrid.CellsCapacities [i] / step_time ;
+
+    tdata->RatesStepTime = step_time ;
+
+    return TDICE_SUCCESS ;
+}
+
+/******************************************************************************/
+
+/* Fills the right hand side: sources + capacity / step time * temperatures */
+
+static Error_t fill_system_vector (ThermalData_t *tdata, Time_t step_time)
+{
+    if (update_capacity_rates (tdata, step_time) == TDICE_FAILURE)    return TDICE_FAILURE ;
+
+    CellIndex_t     size         = tdata->Size ;
+    const double   *rates        = tdata->CapacityRates ;
+    const Source_t *sources      = tdata->PowerGrid.Sources ;
+    Temperature_t  *temperatures = tdata->Temperatures ;
+
+    #pragma omp simd
+    for (CellIndex_t i = 0u ; i < size ; i++)
+
+        temperatures [i] = sources [i] + rates [i] * temperatures [i] ;
+
 #ifdef PRINT_SYSTEM_VECTOR
-    Temperature_t old ;
+    for (CellIndex_t i = 0u ; i < size ; i++)
+
+        fprintf (stderr, " [%7d] | %e [b] = %e [s] + %e [c/dt] * [t]\n",
+                 i, temperatures [i], sources [i], rates [i]) ;
 #endif
-    if (dimensions->NonUniform == 1)
-    {
-        for (CellIndex_t i = 0; i<dimensions->Cell_list.Size; i++)
-            *vector++ =   *sources++
-                          + (*capacities++ / step_time)
-                          * *temperatures++ ;
-    }
-    else
-    {
-        CellIndex_t layer ;
-        CellIndex_t row ;
-        CellIndex_t column ;
 
-        for (layer = first_layer (dimensions) ; layer <= last_layer (dimensions) ; layer++)
-        {
-            for (row = first_row (dimensions) ; row <= last_row (dimensions) ; row++)
-            {
-                for (column = first_column (dimensions) ; column <= last_column (dimensions) ; column++)
-                {
-
-    #ifdef PRINT_SYSTEM_VECTOR
-                    old = *temperatures ;
-    #endif
-
-                    *vector++ = *sources++
-                                + (*capacities++ / step_time)
-                                * *temperatures++ ;
-
-    #ifdef PRINT_SYSTEM_VECTOR
-                    fprintf (stderr,
-                        " l %2d r %4d c %4d [%7d] | %e [b] = %e [s] + %e [c] * %e [t]\n",
-                        layer, row, column,
-                        get_cell_offset_in_stack (dimensions, layer, row, column),
-                        *(vector-1), *(sources-1), *(capacities-1), old) ;
-    #endif
-
-                } // FOR_EVERY_COLUMN
-            } // FOR_EVERY_ROW
-        } // FOR_EVERY_LAYER
-    
-        // Copy the rest of the vector
-        if(topSink && topSink->SinkModel == TDICE_HEATSINK_TOP_PLUGGABLE)
-        {
-            for(row = 0; row < topSink->NRows; row++)
-            {
-                for(column = 0; column < topSink->NColumns; column++)
-                {
-    #ifdef PRINT_SYSTEM_VECTOR
-                    old = *temperatures ;
-    #endif
-
-                    *vector++ = *sources++
-                                + (*capacities++ / step_time)
-                                * *temperatures++ ;
-
-    #ifdef PRINT_SYSTEM_VECTOR
-                    fprintf (stderr,
-                        "      r %4d c %4d [%7d] | %e [b] = %e [s] + %e [c] * %e [t]\n",
-                        row, column,
-                        get_spreader_cell_offset (dimensions, topSink, row, column),
-                        *(vector-1), *(sources-1), *(capacities-1), old) ;
-    #endif
-                }
-            }
-        }
-    }
+    return TDICE_SUCCESS ;
 }
 
 /******************************************************************************/
@@ -1647,6 +1621,41 @@ Error_t pluggable_heatsink(ThermalData_t *tdata, Dimensions_t *dimensions)
 
 /******************************************************************************/
 
+/* Simulates a step with the current sources */
+
+static SimResult_t advance_step
+(
+    ThermalData_t  *tdata,
+    Dimensions_t   *dimensions,
+    Analysis_t     *analysis
+)
+{
+    if(pluggable_heatsink(tdata, dimensions) == TDICE_FAILURE)
+        return TDICE_SOLVER_ERROR ;
+
+    if (fill_system_vector (tdata, analysis->StepTime) == TDICE_FAILURE)
+
+        return TDICE_SOLVER_ERROR ;
+
+    Error_t res = solve_sparse_linear_system (&tdata->SM_A, &tdata->SLUMatrix_B) ;
+
+    if (res != TDICE_SUCCESS)
+
+        return TDICE_SOLVER_ERROR ;
+
+    increase_by_step_time (analysis) ;
+
+    if (slot_completed (analysis) == false)
+
+        return TDICE_STEP_DONE ;
+
+    else
+
+        return TDICE_SLOT_DONE ;
+}
+
+/******************************************************************************/
+
 SimResult_t emulate_step
 (
     ThermalData_t  *tdata,
@@ -1672,29 +1681,7 @@ SimResult_t emulate_step
             return TDICE_END_OF_SIMULATION ;
     }
     
-    if(pluggable_heatsink(tdata, dimensions) == TDICE_FAILURE)
-        return TDICE_SOLVER_ERROR ;
-
-    fill_system_vector
-
-        (dimensions, tdata->ThermalGrid.TopHeatSink, tdata->Temperatures, tdata->PowerGrid.Sources,
-         tdata->PowerGrid.CellsCapacities, tdata->Temperatures, analysis->StepTime) ;
-
-    Error_t res = solve_sparse_linear_system (&tdata->SM_A, &tdata->SLUMatrix_B) ;
-
-    if (res != TDICE_SUCCESS)
-
-        return TDICE_SOLVER_ERROR ;
-
-    increase_by_step_time (analysis) ;
-
-    if (slot_completed (analysis) == false)
-
-        return TDICE_STEP_DONE ;
-
-    else
-
-        return TDICE_SLOT_DONE ;
+    return advance_step (tdata, dimensions, analysis) ;
 }
 
 /******************************************************************************/
@@ -1707,6 +1694,34 @@ SimResult_t emulate_slot
 )
 {
     SimResult_t result ;
+
+    // The sources are constant during a slot: if possible do all the steps at once
+
+    if (   analysis->AnalysisType == TDICE_ANALYSIS_TYPE_TRANSIENT
+        && slot_completed (analysis) == true
+        && tdata->SM_A.Spectral != NULL
+        && update_capacity_rates (tdata, analysis->StepTime) == TDICE_SUCCESS)
+    {
+        if (update_source_vector (&tdata->PowerGrid, dimensions) == TDICE_FAILURE)
+
+            return TDICE_END_OF_SIMULATION ;
+
+        if (advance_slot
+
+                (&tdata->SM_A, tdata->PowerGrid.Sources, tdata->CapacityRates,
+                 tdata->Temperatures, analysis->SlotLength) == TDICE_SUCCESS)
+        {
+            analysis->CurrentTime += analysis->SlotLength ;
+
+            return TDICE_SLOT_DONE ;
+        }
+
+        // The sources have already been updated
+
+        result = advance_step (tdata, dimensions, analysis) ;
+
+        if (result != TDICE_STEP_DONE)    return result ;
+    }
 
     do
     {

@@ -55,6 +55,7 @@ extern "C"
 #include "thermal_grid.h"
 #include "analysis.h"
 #include "direct_solver.h"
+#include "spectral_solver.h"
 
 #include "slu_mt_ddefs.h"
 
@@ -150,6 +151,25 @@ extern "C"
          *  \c TDICE_SOLVER is set to \c superlu */
 
         DirectSolver_t *Solver ;
+
+        /*! Solver for uniform grids, tried before the previous one. It is
+         *  \c NULL if the matrix does not have the required structure, or if
+         *  \c TDICE_SOLVER is set to \c multifrontal */
+
+        SpectralSolver_t *Spectral ;
+
+        /*! Simulates a whole slot at once (see \a advance_slot ). It is built
+         *  the first time that it is needed */
+
+        SpectralSolver_t *Propagator ;
+
+        /*! Number of steps of \a Propagator , 0 if not tried yet */
+
+        Quantity_t PropagatorSteps ;
+
+        /*! Size of the grid, 0 if the unknowns are not on a uniform grid */
+
+        CellIndex_t GridLayers, GridRows, GridColumns ;
 
         /*! Estimate of the number of systems to solve with the same matrix */
 
@@ -283,6 +303,29 @@ extern "C"
         SystemMatrix_t *sysmatrix,
         ThermalGrid_t  *thermal_grid,
         Dimensions_t   *dimensions
+    ) ;
+
+
+
+    /*! Simulates \a steps time steps with constant sources at once
+     *
+     * \param sysmatrix    address of the system matrix (factorized)
+     * \param sources      heat sources
+     * \param rates        capacity of each cell divided by the step time
+     * \param temperatures temperatures to update
+     * \param steps        number of steps
+     *
+     * \return \c TDICE_FAILURE if it is not possible with this matrix. In this
+     *         case \a temperatures is not modified
+     */
+
+    Error_t advance_slot
+    (
+        SystemMatrix_t *sysmatrix,
+        const double   *sources,
+        const double   *rates,
+        double         *temperatures,
+        Quantity_t      steps
     ) ;
 
 
