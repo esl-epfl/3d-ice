@@ -54,6 +54,7 @@ extern "C"
 #include "dimensions.h"
 #include "thermal_grid.h"
 #include "analysis.h"
+#include "direct_solver.h"
 
 #include "slu_mt_ddefs.h"
 
@@ -138,6 +139,21 @@ extern "C"
         /*! SuperLU integer to code the result of the SLU routines */
 
         int_t  SLU_Info ;
+
+        /*! Position (x, y, z) of each unknown, used to order the matrix.
+         *  If \c NULL then the system is solved with SuperLU. */
+
+        double (*Coordinates) [3] ;
+
+        /*! Specialized solver used instead of SuperLU, or \c NULL. SuperLU is
+         *  the fallback if this one fails, or if the environment variable
+         *  \c TDICE_SOLVER is set to \c superlu */
+
+        DirectSolver_t *Solver ;
+
+        /*! Estimate of the number of systems to solve with the same matrix */
+
+        int ExpectedSolutions ;
 
     } ;
 
@@ -250,6 +266,24 @@ extern "C"
      */
 
     Error_t do_factorization (SystemMatrix_t *sysmatrix) ;
+
+
+
+    /*! Stores the position of the cells corresponding to each unknown
+     *
+     *  This is optional, see SystemMatrix_t::Coordinates
+     *
+     * \param sysmatrix    pointer to the system matrix, already built
+     * \param thermal_grid pointer to the thermal grid
+     * \param dimensions   pointer to the structure storing the dimensions
+     */
+
+    void fill_system_matrix_coordinates
+    (
+        SystemMatrix_t *sysmatrix,
+        ThermalGrid_t  *thermal_grid,
+        Dimensions_t   *dimensions
+    ) ;
 
 
 
