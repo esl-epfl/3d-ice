@@ -187,46 +187,15 @@ FORCE_INLINE int chains_body
     return -1 ;
 }
 
-/* out = P in, where P is a matrix of order n stored by columns */
-
-FORCE_INLINE void product_rows
-    (int count, int n, const Lanes_t *restrict P, const Lanes_t *restrict in, Lanes_t *restrict out)
-{
-    Lanes_t t [16] ;
-    for (int i = 0 ; i < count ; i++) t [i] = P [i] * in [0] ;
-    for (int j = 1 ; j < n ; j++)
-        for (int i = 0 ; i < count ; i++) t [i] += P [j * n + i] * in [j] ;
-    for (int i = 0 ; i < count ; i++) out [i] = t [i] ;
-}
-
-FORCE_INLINE void product
-    (int n, const Lanes_t *restrict P, const Lanes_t *restrict in, Lanes_t *restrict out)
-{
-    /* Loops with a constant number of rows are unrolled */
-
-    int i = 0 ;
-    for ( ; n - i > 16 ; i += 8) product_rows (8, n, P + i, in, out + i) ;
-
-    P += i ; out += i ;
-
-#define CASE(count) case count : product_rows (count, n, P, in, out) ; break ;
-    switch (n - i)
-    {
-        CASE (1)  CASE (2)  CASE (3)  CASE (4)  CASE (5)  CASE (6)  CASE (7)  CASE (8)
-        CASE (9)  CASE (10) CASE (11) CASE (12) CASE (13) CASE (14) CASE (15) CASE (16)
-    }
-#undef CASE
-}
-
 /* Solves the block tridiagonal system of a group of frequencies */
 
-FORCE_INLINE void sweep_body (const SpectralSolver_t *s, int k, Lanes_t *restrict x)
+FORCE_INLINE void sweep_body
+    (const SpectralSolver_t *s, int k, Lanes_t *restrict x, PivotVector_t pivot_vector)
 {
-    int n = s->NBlock, ns = s->NS, chunks = s->Stride / LANES ;
-    Lanes_t *const *pivot = s->Pivot + k ;
+    int n = s->NBlock, ns = s->NS ;
     Lanes_t y [MAX_BLOCK], w [MAX_BLOCK] ;
 
-    product (n, pivot [0], x, w) ;
+    pivot_vector (s, 0, k, x, w) ;
     for (int i = 0 ; i < n ; i++) x [i] = w [i] ;
 
     for (int j = 1 ; j < ns ; j++)
@@ -234,14 +203,14 @@ FORCE_INLINE void sweep_body (const SpectralSolver_t *s, int k, Lanes_t *restric
         const double *lower = s->Lower + (size_t) j * n ;
         Lanes_t *v = x + (size_t) j * n ;
         for (int i = 0 ; i < n ; i++) y [i] = v [i] - lower [i] * v [i - n] ;
-        product (n, pivot [(size_t) j * chunks], y, v) ;
+        pivot_vector (s, j, k, y, v) ;
     }
     for (int j = ns - 2 ; j >= 0 ; j--)
     {
         const double *upper = s->Upper + (size_t) j * n ;
         Lanes_t *v = x + (size_t) j * n ;
         for (int i = 0 ; i < n ; i++) y [i] = upper [i] * v [i + n] ;
-        product (n, pivot [(size_t) j * chunks], y, w) ;
+        pivot_vector (s, j, k, y, w) ;
         for (int i = 0 ; i < n ; i++) v [i] -= w [i] ;
     }
 }
@@ -286,14 +255,14 @@ FORCE_INLINE double record_body
  * as above */
 
 FORCE_INLINE int blocks_body
-    (const ModalStepper_t *m, int k, int steps, Lanes_t *restrict observed)
+    (const ModalStepper_t *m, int k, int steps, Lanes_t *restrict observed, PivotVector_t pivot_vector)
 {
     Lanes_t *D = m->Change + (size_t) k * m->Length ;
 
     for (int step = 0 ; step < steps ; step++)
     {
         prepare_body (m, k, D) ;
-        sweep_body (m->Solver, k, D) ;
+        sweep_body (m->Solver, k, D, pivot_vector) ;
 
         double norm = record_body (m, k, D, observed ? observed + step * m->Probes : NULL) ;
         if (norm <= m->Threshold) return step + 1 ;
@@ -312,7 +281,7 @@ FORCE_INLINE int blocks_body
  * group are in the cache. */
 
 FORCE_INLINE int coupled_body
-    (const ModalStepper_t *m, int parity, int steps, Lanes_t *restrict observed)
+    (const ModalStepper_t *m, int parity, int steps, Lanes_t *restrict observed, PivotVector_t pivot_vector)
 {
     const SpectralSolver_t *s = m->Solver ;
     int nl = s->Layers, n = s->NBlock, ns = s->NS, unknowns = nl * ns ;
@@ -342,7 +311,7 @@ FORCE_INLINE int coupled_body
                         Z [j * n + nl + l] = fluid * f [l * ns + j] ;
                     }
 
-                sweep_body (s, k, Z) ;
+                sweep_body (s, k, Z, pivot_vector) ;
                 for (int i = 0 ; i < m->Length ; i++) D [i] -= Z [i] ;
 
                 norm += record_body (m, k, D, observed ? observed + (step - 1) * m->Probes : NULL) ;
@@ -350,7 +319,7 @@ FORCE_INLINE int coupled_body
             if (step == steps) continue ;
 
             prepare_body (m, k, D) ;
-            sweep_body (s, k, D) ;
+            sweep_body (s, k, D, pivot_vector) ;
 
             Lanes_t wall = value [k], fluid = value [m->Chunks + k] ;
 
@@ -383,15 +352,19 @@ typedef struct
 } Kernels_t ;
 
 #define KERNELS(suffix, attributes)                                                        \
+    attributes static void pivot_##suffix                                                  \
+        (const SpectralSolver_t *s, int j, int k,                                          \
+         const Lanes_t *restrict in, Lanes_t *restrict out)                                \
+    { pivot_vector (s, j, k, in, out) ; }                                                  \
     attributes static int chains_##suffix                                                  \
         (const ModalStepper_t *m, int batch, int steps, Lanes_t *restrict observed)        \
     { return chains_body (m, batch, steps, observed) ; }                                   \
     attributes static int blocks_##suffix                                                  \
         (const ModalStepper_t *m, int group, int steps, Lanes_t *restrict observed)        \
-    { return blocks_body (m, group, steps, observed) ; }                                   \
+    { return blocks_body (m, group, steps, observed, pivot_##suffix) ; }                   \
     attributes static int coupled_##suffix                                                 \
         (const ModalStepper_t *m, int parity, int steps, Lanes_t *restrict observed)       \
-    { return coupled_body (m, parity, steps, observed) ; }                                 \
+    { return coupled_body (m, parity, steps, observed, pivot_##suffix) ; }                 \
     static const Kernels_t kernels_##suffix =                                              \
     { chains_##suffix, blocks_##suffix, coupled_##suffix } ;
 

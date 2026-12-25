@@ -52,6 +52,7 @@
 #define MAX_OFFSETS 16          /* distinct diagonals of the matrix        */
 #define LANES       8           /* frequencies processed together          */
 #define MAX_BLOCK   64          /* layers x components                     */
+#define MAX_RANK    8           /* columns of the factors of a pivot       */
 #define MAX_DENSE   600         /* largest order of the dense correction   */
 #define KRYLOV      40          /* iterations of the iterative correction  */
 
@@ -112,12 +113,22 @@ struct SpectralSolver_t
     double  *Lower, *Upper ;
     Model_t  Model ;
 
-    /* Inverses of the pivot blocks [NS x groups of LANES frequencies]. Equal
-     * ones are stored once */
+    /* Inverses of the pivot blocks [NS x groups of LANES frequencies]. Along S
+     * they tend to a constant matrix. Heat conduction gets there after some
+     * rows, but the coolant does not: then the difference is a matrix with a
+     * low rank. A pivot is one of these:
+     *
+     *    Rank < 0     [NBlock x NBlock]
+     *    Rank >= 0    Limit + A B'     A, B [NBlock x Rank], one after the other */
 
     Lanes_t **Pivot ;
+    int      *Rank ;
+    Lanes_t  *Limit ;           /* [groups][NBlock x NBlock] */
+
     Lanes_t **PivotStorage ;
     int       NPivots ;
+    Lanes_t  *Free ;            /* memory of the last element of the storage */
+    size_t    NFree ;
 
     /* If the coefficients are constant along S too: transform along S, and then
      * tridiagonal systems along the layers */
@@ -156,6 +167,91 @@ struct SpectralSolver_t
 void *spectral_alloc (size_t count, size_t size) ;
 
 #define NEW(type, count) ((type *) spectral_alloc ((size_t) (count), sizeof (type)))
+
+/* out = P in + A c, for some rows. P is [n x n] and A is [n x rank], both are
+ * stored by columns. The result is written at the end, it may be in */
+
+FORCE_INLINE void matrix_rows
+(
+    int count, int n, int rank,
+    const Lanes_t *restrict P, const Lanes_t *restrict A,
+    const Lanes_t *in, const Lanes_t *restrict c, Lanes_t *out
+)
+{
+    /* One loop for the two matrices, so that the sums stay in the registers */
+
+    Lanes_t t [16] ;
+    for (int i = 0 ; i < count ; i++) t [i] = P [i] * in [0] ;
+    for (int j = 1 ; j < n + rank ; j++)
+    {
+        P += n ; in++ ;
+        if (j == n) { P = A ; in = c ; }
+        for (int i = 0 ; i < count ; i++) t [i] += P [i] * in [0] ;
+    }
+    for (int i = 0 ; i < count ; i++) out [i] = t [i] ;
+}
+
+FORCE_INLINE void matrix_vector
+(
+    int n, int rank, const Lanes_t *restrict P, const Lanes_t *restrict A,
+    const Lanes_t *restrict in, const Lanes_t *restrict c, Lanes_t *restrict out
+)
+{
+    /* Loops with a constant number of rows are unrolled */
+
+    int i = 0 ;
+    for ( ; n - i > 16 ; i += 8) matrix_rows (8, n, rank, P + i, A + i, in, c, out + i) ;
+
+    P += i ; A += i ; out += i ;
+
+#define CASE(count) case count : matrix_rows (count, n, rank, P, A, in, c, out) ; break ;
+    switch (n - i)
+    {
+        CASE (1)  CASE (2)  CASE (3)  CASE (4)  CASE (5)  CASE (6)  CASE (7)  CASE (8)
+        CASE (9)  CASE (10) CASE (11) CASE (12) CASE (13) CASE (14) CASE (15) CASE (16)
+    }
+#undef CASE
+}
+
+/* Product with the inverse of the pivot of a row of S */
+
+FORCE_INLINE void pivot_vector
+    (const SpectralSolver_t *s, int j, int k, const Lanes_t *restrict in, Lanes_t *restrict out)
+{
+    int n = s->NBlock ;
+    size_t at = (size_t) j * (s->Stride / LANES) + k ;
+    const Lanes_t *P = s->Pivot [at] ;
+    Lanes_t c [MAX_RANK] ;
+    int rank = s->Rank [at] ;
+
+    const Lanes_t *matrix = s->Limit + (size_t) k * n * n, *B = P + rank * n ;
+
+    /* Four independent sums: every row waits for the result of the one before,
+     * and a single sum would take longer than the product with the matrix */
+
+    for (int q = 0 ; q < rank ; q++, B += n)
+    {
+        Lanes_t t [4] = { B [0] * in [0], B [1] * in [1], B [2] * in [2] } ;
+        t [3] = n > 3 ? B [3] * in [3] : t [0] * 0.0 ;
+
+        int i = 4 ;
+        for ( ; i + 4 <= n ; i += 4)
+            for (int r = 0 ; r < 4 ; r++) t [r] += B [i + r] * in [i + r] ;
+        for ( ; i < n ; i++) t [i & 3] += B [i] * in [i] ;
+
+        c [q] = (t [0] + t [1]) + (t [2] + t [3]) ;
+    }
+
+    if (rank < 0) matrix = P, rank = 0 ;
+
+    matrix_vector (n, rank, matrix, P, in, c, out) ;
+}
+
+/* The function above is only compiled once for each instruction set: it is long
+ * because of the constant loops */
+
+typedef void (*PivotVector_t)
+    (const SpectralSolver_t *s, int j, int k, const Lanes_t *restrict in, Lanes_t *restrict out) ;
 
 /* The solver of a grid of rows x columns cells, from the matrix of a smaller
  * one ("twin") with the same layers and the same coefficients: the first two,

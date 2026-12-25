@@ -60,6 +60,11 @@ extern void dgetri_
 /* Pivots along S are considered equal below this relative difference */
 #define PIVOT_TOLERANCE 1e-15
 
+/* Accepted error of the pivots of an infinite number of rows, and iterations to
+ * find them */
+#define LIMIT_TOLERANCE 1e-13
+#define MAX_DOUBLINGS   40
+
 /******************************************************************************/
 
 void *spectral_alloc (size_t count, size_t size)
@@ -292,30 +297,10 @@ FORCE_INLINE void invert_body (int n, Lanes_t *restrict A)
     }
 }
 
-/* out = P in, for the rows from .. from + count - 1 of the n x n matrix P */
-
-FORCE_INLINE void multiply_rows
-    (int count, int n, const Lanes_t *restrict P, const Lanes_t *restrict in, Lanes_t *restrict out)
-{
-    Lanes_t t [8] ;
-    for (int i = 0 ; i < count ; i++) t [i] = P [i] * in [0] ;
-    for (int j = 1 ; j < n ; j++)
-        for (int i = 0 ; i < count ; i++) t [i] += P [j * n + i] * in [j] ;
-    for (int i = 0 ; i < count ; i++) out [i] = t [i] ;
-}
-
-FORCE_INLINE void multiply
-    (int n, const Lanes_t *restrict P, const Lanes_t *restrict in, Lanes_t *restrict out)
-{
-    int i = 0 ;
-    for ( ; i + 8 <= n ; i += 8) multiply_rows (8, n, P + i, in, out + i) ;
-    if  (   i + 4 <= n)        { multiply_rows (4, n, P + i, in, out + i) ; i += 4 ; }
-    for ( ; i < n ; i++)         multiply_rows (1, n, P + i, in, out + i) ;
-}
-
 /* Solves the block tridiagonal systems. V is [NBlock x NS x Stride]. */
 
-FORCE_INLINE void tridiagonal_body (const SpectralSolver_t *s, double *restrict V)
+FORCE_INLINE void tridiagonal_body
+    (const SpectralSolver_t *s, double *restrict V, PivotVector_t pivot_vector)
 {
     int n = s->NBlock, ns = s->NS, chunks = s->Stride / LANES ;
     size_t block = (size_t) ns * chunks ;
@@ -333,7 +318,7 @@ FORCE_INLINE void tridiagonal_body (const SpectralSolver_t *s, double *restrict 
             if (j == 0) for (int i = 0 ; i < n ; i++) y [i] = v [i * block] ;
             else        for (int i = 0 ; i < n ; i++) y [i] = v [i * block] - lower [i] * t [i] ;
 
-            multiply (n, s->Pivot [(size_t) j * chunks + k], y, t) ;
+            pivot_vector (s, j, k, y, t) ;
 
             for (int i = 0 ; i < n ; i++) v [i * block] = t [i] ;
         }
@@ -348,7 +333,7 @@ FORCE_INLINE void tridiagonal_body (const SpectralSolver_t *s, double *restrict 
             for (int i = 0 ; i < n ; i++) y [i] = upper [i] * t [i] ;
 
             Lanes_t w [MAX_BLOCK] ;
-            multiply (n, s->Pivot [(size_t) j * chunks + k], y, w) ;
+            pivot_vector (s, j, k, y, w) ;
 
             for (int i = 0 ; i < n ; i++) v [i * block] = t [i] = v [i * block] - w [i] ;
         }
@@ -360,7 +345,8 @@ FORCE_INLINE void tridiagonal_body (const SpectralSolver_t *s, double *restrict 
  * so that the pivots are read from the cache. */
 
 FORCE_INLINE void condense_body
-    (const SpectralSolver_t *s, int k, Lanes_t *restrict X, double *restrict even, double *restrict odd)
+    (const SpectralSolver_t *s, int k, Lanes_t *restrict X, double *restrict even, double *restrict odd,
+     PivotVector_t pivot_vector)
 {
     int n = s->NBlock, nl = s->Layers, ns = s->NS, chunks = s->Stride / LANES ;
     size_t unknowns = (size_t) nl * ns ;
@@ -373,7 +359,6 @@ FORCE_INLINE void condense_body
 
         for (int j = source ; j < ns ; j++)
         {
-            const Lanes_t *P = s->Pivot [(size_t) j * chunks + k] ;
             const double *lower = s->Lower + (size_t) j * n ;
 
             for (int l = 0 ; l < nl ; l++)
@@ -389,12 +374,11 @@ FORCE_INLINE void condense_body
                 }
                 else for (int i = 0 ; i < n ; i++) y [i] = - lower [i] * x [i - nl * n] ;
 
-                multiply (n, P, y, x) ;
+                pivot_vector (s, j, k, y, x) ;
             }
         }
         for (int j = ns - 1 ; j >= 0 ; j--)
         {
-            const Lanes_t *P = s->Pivot [(size_t) j * chunks + k] ;
             const double *upper = s->Upper + (size_t) j * n ;
 
             for (int l = 0 ; l < nl ; l++)
@@ -404,7 +388,7 @@ FORCE_INLINE void condense_body
                 if (j < ns - 1)
                 {
                     for (int i = 0 ; i < n ; i++) y [i] = upper [i] * x [i + nl * n] ;
-                    multiply (n, P, y, w) ;
+                    pivot_vector (s, j, k, y, w) ;
                     if (j >= source) for (int i = 0 ; i < n ; i++) x [i] -= w [i] ;
                     else             for (int i = 0 ; i < n ; i++) x [i]  = - w [i] ;
                 }
@@ -461,12 +445,352 @@ FORCE_INLINE void vertical_body (const SpectralSolver_t *s, double *restrict V)
     }
 }
 
-/* A B, all of order n and stored by columns */
+/* C = A B, where A has order n. All are stored by columns */
 
-FORCE_INLINE void product
-    (int n, const Lanes_t *restrict A, const Lanes_t *restrict B, Lanes_t *restrict C)
+FORCE_INLINE void multiply_body
+    (int n, int columns, const Lanes_t *restrict A, const Lanes_t *restrict B, Lanes_t *restrict C)
 {
-    for (int c = 0 ; c < n ; c++) multiply (n, A, B + c * n, C + c * n) ;
+    for (int c = 0 ; c < columns ; c++) matrix_vector (n, 0, A, A, B + c * n, A, C + c * n) ;
+}
+
+/* The elimination calls these two instead of including them */
+
+typedef void (*Invert_t)   (int n, Lanes_t *restrict A) ;
+typedef void (*Multiply_t) (int n, int columns, const Lanes_t *restrict A, const Lanes_t *restrict B, Lanes_t *restrict C) ;
+
+/* Absolute value and greatest lane */
+
+typedef long long Bits_t __attribute__((vector_size (LANES * sizeof (double)))) ;
+
+#define MAGNITUDE(v) ((Lanes_t) ((Bits_t) (v) & INT64_MAX))
+
+FORCE_INLINE double greatest (Lanes_t v)
+{
+    double max = 0.0 ;
+    for (int i = 0 ; i < LANES ; i++) if (!(v [i] <= max)) max = v [i] ;
+    return max ;
+}
+
+/* Greatest element of E in each lane, relative to the square roots of the
+ * diagonal */
+
+FORCE_INLINE void scaled_norm
+    (int n, const Lanes_t *restrict scale, const Lanes_t *restrict E, Lanes_t *norm)
+{
+    Lanes_t max = scale [0] * 0.0 ;
+    for (int c = 0 ; c < n ; c++)
+        for (int r = 0 ; r < n ; r++)
+        {
+            Lanes_t v = MAGNITUDE (E [c * n + r]) * scale [r] * scale [c] ;
+            for (int i = 0 ; i < LANES ; i++) if (!(v [i] <= max [i])) max [i] = v [i] ;
+        }
+    *norm = max ;
+}
+
+FORCE_INLINE double scaled_maximum (int n, const Lanes_t *restrict scale, const Lanes_t *restrict E)
+{
+    Lanes_t norm ;
+    scaled_norm (n, scale, E, &norm) ;
+    return greatest (norm) ;
+}
+
+/* Approximates E = A B' with the least columns, choosing one after the other the
+ * greatest element of what is left. E is overwritten. The result is the number
+ * of columns, -1 if the maximum is not enough. */
+
+FORCE_INLINE int compress_body
+(
+    int n, int maximum, const Lanes_t *restrict scale,
+    Lanes_t *restrict E, Lanes_t *restrict A, Lanes_t *restrict B
+)
+{
+    for (int rank = 0 ; ; rank++)
+    {
+        Lanes_t norm, weight ;
+        double  best = -1.0 ;
+        int     row = 0, column = 0 ;
+
+        scaled_norm (n, scale, E, &norm) ;
+
+        if (greatest (norm) <= PIVOT_TOLERANCE) return rank ;
+        if (rank == maximum) return -1 ;
+
+        for (int i = 0 ; i < LANES ; i++) weight [i] = norm [i] > PIVOT_TOLERANCE ? 1.0 / norm [i] : 0.0 ;
+
+        for (int c = 0 ; c < n ; c++)
+            for (int r = 0 ; r < n ; r++)
+            {
+                Lanes_t v = MAGNITUDE (E [c * n + r]) * scale [r] * scale [c] * weight ;
+                double sum = 0.0 ;
+                for (int i = 0 ; i < LANES ; i++) sum += v [i] ;
+                if (sum > best) { best = sum ; row = r ; column = c ; }
+            }
+
+        Lanes_t inverse = E [column * n + row], *a = A + rank * n, *b = B + rank * n ;
+        for (int i = 0 ; i < LANES ; i++) inverse [i] = weight [i] * inverse [i] != 0.0 ? 1.0 / inverse [i] : 0.0 ;
+
+        for (int r = 0 ; r < n ; r++) a [r] = E [column * n + r] * inverse ;
+        for (int c = 0 ; c < n ; c++) b [c] = E [c * n + row] ;
+        for (int c = 0 ; c < n ; c++)
+            for (int r = 0 ; r < n ; r++) E [c * n + r] -= a [r] * b [c] ;
+    }
+}
+
+/* Block of a row before the elimination, minus the effect of the row before if
+ * its pivot X is given */
+
+FORCE_INLINE void pivot_block
+(
+    const SpectralSolver_t *s, const Model_t *m, int j, int k,
+    const double *restrict cosine, const Lanes_t *restrict X, Lanes_t *restrict M
+)
+{
+    int n = s->NBlock, nl = s->Layers ;
+    const double *diagonal = m->Diagonal + (size_t) j * n ;
+    const double *vertical = m->Vertical + (size_t) j * n * n ;
+    const double *along    = m->Along    + (size_t) j * nl ;
+    const double *lower    = s->Lower    + (size_t) j * n ;
+    const double *upper    = s->Upper    + ((size_t) j - 1) * n ;
+    const Lanes_t wave = *(const Lanes_t *) (cosine + (size_t) k * LANES), zero = wave * 0.0 ;
+
+    for (int c = 0 ; c < n ; c++)
+        for (int r = 0 ; r < n ; r++)
+        {
+            Lanes_t value = zero + vertical [c * n + r] ;
+            if (r == c) value += diagonal [r] ;
+            if (s->NComponents == 1 ? r == c : abs (r - c) == nl) value += along [r % nl] * wave ;
+            if (X != NULL) value -= lower [r] * X [c * n + r] * upper [c] ;
+            M [c * n + r] = value ;
+        }
+}
+
+/* Pivots of an infinite number of rows equal to j: X = (M - L X U)^-1, by cyclic
+ * reduction. The number of rows doubles in every iteration. Returns 0 if it
+ * does not converge. W is a work space with 9 blocks. */
+
+FORCE_INLINE int limit_body
+(
+    const SpectralSolver_t *s, const Model_t *m, int j, int k,
+    const double *restrict cosine, Lanes_t *restrict X, Lanes_t *restrict W,
+    Invert_t invert, Multiply_t multiply
+)
+{
+    int n = s->NBlock, converged = 0 ;
+    size_t block = (size_t) n * n ;
+    const double *lower = s->Lower + (size_t) j * n, *upper = s->Upper + ((size_t) j - 1) * n ;
+    Lanes_t *A = W, *C = W + block, *M = W + 2 * block, *H = W + 3 * block, *Z = W + 4 * block ;
+    Lanes_t *AZ = W + 5 * block, *CZ = W + 6 * block, *T = W + 7 * block, *Q = W + 8 * block ;
+    Lanes_t scale [MAX_BLOCK] ;
+
+    pivot_block (s, m, j, k, cosine, NULL, M) ;
+    memcpy (H, M, sizeof (Lanes_t) * block) ;
+
+    for (size_t i = 0 ; i < block ; i++) A [i] = C [i] = M [0] * 0.0 ;
+    for (int i = 0 ; i < n ; i++)
+    {
+        A [i * n + i] += lower [i] ;
+        C [i * n + i] += upper [i] ;
+        for (int q = 0 ; q < LANES ; q++) scale [i][q] = 1.0 / sqrt (fabs (M [i * n + i][q])) ;
+    }
+
+    for (int iteration = 0 ; iteration < MAX_DOUBLINGS && !converged ; iteration++)
+    {
+        memcpy (Z, M, sizeof (Lanes_t) * block) ;
+        invert (n, Z) ;
+        multiply (n, n, A, Z, AZ) ;
+        multiply (n, n, C, Z, CZ) ;
+        multiply (n, n, AZ, C, T) ;
+        multiply (n, n, CZ, A, Q) ;
+
+        converged = scaled_maximum (n, scale, T) <= 1e-2 * PIVOT_TOLERANCE ;
+
+        for (size_t i = 0 ; i < block ; i++) { H [i] -= T [i] ; M [i] -= T [i] + Q [i] ; }
+
+        multiply (n, n, AZ, A, T) ;
+        multiply (n, n, CZ, C, Q) ;
+        for (size_t i = 0 ; i < block ; i++) { A [i] = - T [i] ; C [i] = - Q [i] ; }
+    }
+    if (!converged) return 0 ;
+
+    invert (n, H) ;
+    pivot_block (s, m, j, k, cosine, H, X) ;
+    invert (n, X) ;
+
+    for (int i = 0 ; i < n ; i++)
+        for (int q = 0 ; q < LANES ; q++) scale [i][q] = 1.0 / sqrt (fabs (X [i * n + i][q])) ;
+
+    for (size_t i = 0 ; i < block ; i++) H [i] -= X [i] ;
+
+    return scaled_maximum (n, scale, H) <= LIMIT_TOLERANCE ;
+}
+
+/* E = F + A B', where F may be NULL */
+
+FORCE_INLINE void low_rank_sum
+(
+    int n, int rank, const Lanes_t *restrict F,
+    const Lanes_t *restrict A, const Lanes_t *restrict B, Lanes_t *restrict E
+)
+{
+    for (int c = 0 ; c < n ; c++)
+        for (int r = 0 ; r < n ; r++)
+        {
+            Lanes_t sum = F != NULL ? F [c * n + r] : A [0] * 0.0 ;
+            for (int q = 0 ; q < rank ; q++) sum += A [q * n + r] * B [q * n + c] ;
+            E [c * n + r] = sum ;
+        }
+}
+
+/* Memory for the pivots */
+
+static Lanes_t *reserve (SpectralSolver_t *s, size_t count)
+{
+    if (count > s->NFree)
+    {
+        size_t size = count > 4096u ? count : 4096u ;
+
+        if ((s->Free = NEW (Lanes_t, size)) == NULL) { s->NFree = 0 ; return NULL ; }
+
+        s->PivotStorage [s->NPivots++] = s->Free ;
+        s->NFree = size ;
+    }
+    Lanes_t *memory = s->Free ;
+    s->Free  += count ;
+    s->NFree -= count ;
+    return memory ;
+}
+
+/* Pivots of a group of frequencies. same [j] tells if the coefficients of the
+ * row j are the ones of the row before. If limit is 0 all the blocks are
+ * stored. W is a work space with 11 blocks. The result is 0 if the memory is not
+ * enough, -1 if the check of the low rank pivots fails. */
+
+FORCE_INLINE int eliminate_body
+(
+    SpectralSolver_t *s, const Model_t *m, int k, const double *restrict cosine,
+    const char *restrict same, int limit, Lanes_t *restrict W,
+    Invert_t invert, Multiply_t multiply
+)
+{
+    int n = s->NBlock, ns = s->NS, chunks = s->Stride / LANES ;
+    int maximum = n / 3 < MAX_RANK ? n / 3 : MAX_RANK ;
+    size_t block = (size_t) n * n, bytes = sizeof (Lanes_t) * block ;
+
+    Lanes_t *F = s->Limit + (size_t) k * block ;
+    Lanes_t *now = W, *before = W + block, *E = W + 2 * block ;
+    Lanes_t scale [MAX_BLOCK], A [MAX_RANK * MAX_BLOCK], B [MAX_RANK * MAX_BLOCK] ;
+
+    int  state = limit ? 0 : 2 ;    /* 0: F not known, 1: known, 2: not used any more */
+    int  rank  = -1 ;               /* of the row before */
+
+    for (int j = 0 ; j < ns ; j++)
+    {
+        size_t at = (size_t) j * chunks + k ;
+
+        if (state == 1 && !same [j]) state = 2 ;
+
+        if (state == 0 && same [j] && j + 8 < ns)
+        {
+            state = limit_body (s, m, j, k, cosine, F, E, invert, multiply) ? 1 : 2 ;
+
+            for (int i = 0 ; i < n ; i++)
+                for (int q = 0 ; q < LANES ; q++) scale [i][q] = 1.0 / sqrt (fabs (F [i * n + i][q])) ;
+        }
+
+        int last = j + 1 == ns || !same [j + 1] ;
+
+        if (state == 1 && rank >= 0)
+        {
+            /* X = F + A B' in the row before gives, in this one,
+             *
+             *    F + V K^-1 (F'U B)'     V = F L A     K = I - (U B)' V          */
+
+            const double *lower = s->Lower + (size_t) j * n, *upper = s->Upper + ((size_t) j - 1) * n ;
+            Lanes_t V [MAX_RANK * MAX_BLOCK], G [MAX_RANK * MAX_BLOCK], K [MAX_RANK * MAX_RANK], y [MAX_BLOCK] ;
+
+            if (last) low_rank_sum (n, rank, F, A, B, before) ;
+
+            for (int q = 0 ; q < rank ; q++)
+            {
+                for (int i = 0 ; i < n ; i++) { y [i] = lower [i] * A [q * n + i] ; G [q * n + i] = upper [i] * B [q * n + i] ; }
+                multiply (n, 1, F, y, V + q * n) ;
+            }
+            for (int q = 0 ; q < rank ; q++)
+                for (int p = 0 ; p < rank ; p++)
+                {
+                    Lanes_t sum = V [0] * 0.0 + (p == q ? 1.0 : 0.0) ;
+                    for (int i = 0 ; i < n ; i++) sum -= G [p * n + i] * V [q * n + i] ;
+                    K [q * rank + p] = sum ;
+                }
+            if (rank > 0) invert (rank, K) ;
+
+            for (int q = 0 ; q < rank ; q++)
+                for (int i = 0 ; i < n ; i++)
+                {
+                    Lanes_t a = V [i] * K [q * rank], b = F [i * n] * G [q * n] ;
+                    for (int p = 1 ; p < rank ; p++) a += V [p * n + i] * K [q * rank + p] ;
+                    for (int r = 1 ; r < n ; r++)    b += F [i * n + r] * G [q * n + r] ;
+                    A [q * n + i] = a ;
+                    B [q * n + i] = b ;
+                }
+
+            if (last)
+            {
+                /* Compare with the pivot that comes from the row before */
+
+                pivot_block (s, m, j, k, cosine, before, now) ;
+                invert (n, now) ;
+                low_rank_sum (n, rank, F, A, B, E) ;
+                for (size_t i = 0 ; i < block ; i++) E [i] -= now [i] ;
+
+                if (!(scaled_maximum (n, scale, E) <= LIMIT_TOLERANCE)) return -1 ;
+
+                memcpy (before, now, bytes) ;
+            }
+            else if (rank > 0 && j % 8 == 0)
+            {
+                /* The rank decreases along S */
+
+                low_rank_sum (n, rank, NULL, A, B, E) ;
+                int less = compress_body (n, rank - 1, scale, E, V, G) ;
+
+                if (less >= 0)
+                {
+                    rank = less ;
+                    memcpy (A, V, sizeof (Lanes_t) * (size_t) (rank * n)) ;
+                    memcpy (B, G, sizeof (Lanes_t) * (size_t) (rank * n)) ;
+                }
+            }
+        }
+        else
+        {
+            /* The pivot of the row before is in before */
+
+            pivot_block (s, m, j, k, cosine, j > 0 ? before : NULL, now) ;
+            invert (n, now) ;
+
+            rank = -1 ;
+            if (state == 1)
+            {
+                for (size_t i = 0 ; i < block ; i++) E [i] = now [i] - F [i] ;
+                rank = compress_body (n, maximum, scale, E, A, B) ;
+            }
+            memcpy (before, now, bytes) ;
+        }
+        Lanes_t *P = reserve (s, rank < 0 ? block : (size_t) (2 * rank * n + 1)) ;
+        if (P == NULL) return 0 ;
+
+        s->Pivot [at] = P ;
+        s->Rank  [at] = rank ;
+
+        if (rank < 0) memcpy (P, now, bytes) ;
+        else
+        {
+            memcpy (P,            A, sizeof (Lanes_t) * (size_t) (rank * n)) ;
+            memcpy (P + rank * n, B, sizeof (Lanes_t) * (size_t) (rank * n)) ;
+        }
+    }
+    return 1 ;
 }
 
 /* The solution of A x(i+1) = p + R x(i), where R is diagonal, changes by
@@ -477,12 +801,13 @@ FORCE_INLINE void product
  * squaring. A is overwritten by the matrix that multiplies r. */
 
 FORCE_INLINE void propagator_body
-    (int n, int steps, const double *restrict rates, Lanes_t *restrict A, Lanes_t *restrict W)
+    (int n, int steps, const double *restrict rates, Lanes_t *restrict A, Lanes_t *restrict W,
+     Invert_t invert, Multiply_t multiply)
 {
     size_t block = (size_t) n * n ;
     Lanes_t *M = W, *P = W + block, *S = W + 2 * block, *T = W + 3 * block, *t ;
 
-    invert_body (n, A) ;
+    invert (n, A) ;
 
     for (int c = 0 ; c < n ; c++)
         for (int i = 0 ; i < n ; i++)
@@ -498,24 +823,24 @@ FORCE_INLINE void propagator_body
     {
         /* S(2i) = S(i) + M^i S(i)      M^2i = M^i M^i */
 
-        product (n, P, S, T) ;
+        multiply (n, n, P, S, T) ;
         for (size_t i = 0 ; i < block ; i++) S [i] += T [i] ;
-        product (n, P, P, T) ; t = P ; P = T ; T = t ;
+        multiply (n, n, P, P, T) ; t = P ; P = T ; T = t ;
 
         if (steps & bit)
         {
-            product (n, M, S, T) ; t = S ; S = T ; T = t ;
+            multiply (n, n, M, S, T) ; t = S ; S = T ; T = t ;
             for (int i = 0 ; i < n ; i++) S [i * n + i] += 1.0 ;
-            product (n, M, P, T) ; t = P ; P = T ; T = t ;
+            multiply (n, n, M, P, T) ; t = P ; P = T ; T = t ;
         }
     }
-    product (n, S, A, T) ;
+    multiply (n, n, S, A, T) ;
     memcpy (A, T, block * sizeof (Lanes_t)) ;
 }
 
 /* V is [Layers x NS x Stride] */
 
-FORCE_INLINE void propagate_body (const SpectralSolver_t *s, double *restrict V)
+FORCE_INLINE void propagate_body (const SpectralSolver_t *s, double *restrict V, Multiply_t multiply)
 {
     int n = s->Layers ;
     size_t groups = (size_t) s->NS * s->Stride / LANES ;
@@ -524,8 +849,9 @@ FORCE_INLINE void propagate_body (const SpectralSolver_t *s, double *restrict V)
     for (size_t g = 0 ; g < groups ; g++)
     {
         Lanes_t in [MAX_BLOCK], out [MAX_BLOCK] ;
-        for (int l = 0 ; l < n ; l++) in [l] = base [l * groups + g] ;
-        multiply (n, s->Propagator + g * n * n, in, out) ;
+        in [0] = base [g] ;
+        for (int l = 1 ; l < n ; l++) in [l] = base [l * groups + g] ;
+        multiply (n, 1, s->Propagator + g * n * n, in, out) ;
         for (int l = 0 ; l < n ; l++) base [l * groups + g] = out [l] ;
     }
 }
@@ -618,6 +944,8 @@ typedef struct
     void (*Fold)        (const SpectralSolver_t *, int) ;
     void (*Unfold)      (const SpectralSolver_t *, int, Progress_t *) ;
     void (*Invert)      (int, Lanes_t *restrict) ;
+    int  (*Eliminate)   (SpectralSolver_t *, const Model_t *, int, const double *restrict,
+                         const char *restrict, int, Lanes_t *restrict) ;
     void (*Tridiagonal) (const SpectralSolver_t *, double *restrict) ;
     void (*Condense)    (const SpectralSolver_t *, int, Lanes_t *restrict, double *restrict, double *restrict) ;
     void (*Vertical)    (const SpectralSolver_t *, double *restrict) ;
@@ -640,21 +968,35 @@ typedef struct
     { unfold_body (s, component, progress) ; }                                        \
     attributes static void invert_##suffix (int n, Lanes_t *restrict A)               \
     { invert_body (n, A) ; }                                                          \
+    attributes static void multiply_##suffix                                          \
+        (int n, int columns, const Lanes_t *restrict A, const Lanes_t *restrict B,    \
+         Lanes_t *restrict C)                                                         \
+    { multiply_body (n, columns, A, B, C) ; }                                         \
+    attributes static int eliminate_##suffix                                          \
+        (SpectralSolver_t *s, const Model_t *m, int k, const double *restrict cosine, \
+         const char *restrict same, int limit, Lanes_t *restrict W)                   \
+    { return eliminate_body (s, m, k, cosine, same, limit, W,                         \
+                             invert_##suffix, multiply_##suffix) ; }                  \
+    attributes static void pivot_##suffix                                             \
+        (const SpectralSolver_t *s, int j, int k,                                     \
+         const Lanes_t *restrict in, Lanes_t *restrict out)                           \
+    { pivot_vector (s, j, k, in, out) ; }                                             \
     attributes static void tridiagonal_##suffix                                       \
         (const SpectralSolver_t *s, double *restrict V)                    \
-    { tridiagonal_body (s, V) ; }                                              \
+    { tridiagonal_body (s, V, pivot_##suffix) ; }                                     \
     attributes static void condense_##suffix                                          \
         (const SpectralSolver_t *s, int k, Lanes_t *restrict X,                       \
          double *restrict even, double *restrict odd)                                 \
-    { condense_body (s, k, X, even, odd) ; }                                          \
+    { condense_body (s, k, X, even, odd, pivot_##suffix) ; }                          \
     attributes static void vertical_##suffix                                          \
         (const SpectralSolver_t *s, double *restrict V) { vertical_body (s, V) ; }    \
     attributes static void power_##suffix                                             \
         (int n, int steps, const double *restrict rates,                              \
          Lanes_t *restrict A, Lanes_t *restrict W)                                    \
-    { propagator_body (n, steps, rates, A, W) ; }                                     \
+    { propagator_body (n, steps, rates, A, W, invert_##suffix, multiply_##suffix) ; } \
     attributes static void propagate_##suffix                                         \
-        (const SpectralSolver_t *s, double *restrict V) { propagate_body (s, V) ; }   \
+        (const SpectralSolver_t *s, double *restrict V)          \
+    { propagate_body (s, V, multiply_##suffix) ; }                                    \
     attributes static void mirror_##suffix                                            \
         (int n, int stride, const double *restrict in, double *restrict out)          \
     { mirror_body (n, stride, in, out) ; }                                            \
@@ -668,6 +1010,7 @@ typedef struct
     static const Kernels_t kernels_##suffix =                                         \
     {                                                                                 \
         residual_##suffix, fold_##suffix, unfold_##suffix, invert_##suffix,           \
+        eliminate_##suffix,                                                           \
         tridiagonal_##suffix, condense_##suffix, vertical_##suffix,                   \
         power_##suffix, propagate_##suffix, mirror_##suffix, unmirror_##suffix,        \
         modal_residual_##suffix                                                       \
@@ -1049,30 +1392,36 @@ static Progress_t transform_backward (SpectralSolver_t *s, const Kernels_t *kern
 /*                          Block tridiagonal systems                         */
 /******************************************************************************/
 
-/* Block elimination along S. If the coefficients do not change then the pivots
- * converge quickly, and from there on the same block is used. */
+/* Block elimination along S. A group of frequencies whose low rank pivots are not
+ * accurate is eliminated again with all the blocks */
 
 static Error_t eliminate (SpectralSolver_t *s, const Model_t *m, const Kernels_t *kernels)
 {
     int n = s->NBlock, nl = s->Layers, ns = s->NS, chunks = s->Stride / LANES ;
     size_t block = (size_t) n * n ;
 
-    s->Pivot        = NEW (Lanes_t *, (size_t) ns * chunks) ;
-    s->PivotStorage = NEW (Lanes_t *, (size_t) ns * chunks) ;
-    if (!s->Pivot || !s->PivotStorage) return TDICE_FAILURE ;
+    /* The memory of a group may be reserved twice, if the first time it fails */
 
-    double *cosine    = NEW (double, s->Stride) ;
-    int    *converged = NEW (int, chunks) ;
-    if (!cosine || !converged) { free (cosine) ; free (converged) ; return TDICE_FAILURE ; }
-    for (int k = 0 ; k < s->Stride ; k++)
+    s->Pivot        = NEW (Lanes_t *, (size_t) ns * chunks) ;
+    s->Rank         = NEW (int,       (size_t) ns * chunks) ;
+    s->PivotStorage = NEW (Lanes_t *, (size_t) ns * chunks * 2u) ;
+    s->Limit        = NEW (Lanes_t,   block * (size_t) chunks) ;
+
+    double  *cosine = NEW (double, s->Stride) ;
+    char    *same   = NEW (char, ns) ;
+    Lanes_t *W      = NEW (Lanes_t, block * 11u) ;
+
+    Error_t result = s->Pivot && s->Rank && s->PivotStorage && s->Limit && cosine && same && W
+
+        ? TDICE_SUCCESS : TDICE_FAILURE ;
+
+    for (int k = 0 ; k < s->Stride && result == TDICE_SUCCESS ; k++)
     {
         int frequency = spectral_frequency (s, k) ;
         cosine [k] = 2.0 * cos (M_PI * frequency / (s->NComponents == 1 ? s->NT : s->NT - 1)) ;
     }
 
-    Error_t result = TDICE_SUCCESS ;
-
-    for (int j = 0 ; j < ns && result == TDICE_SUCCESS ; j++)
+    for (int j = 2 ; j < ns && result == TDICE_SUCCESS ; j++)
     {
         const double *diagonal = m->Diagonal + (size_t) j * n ;
         const double *vertical = m->Vertical + (size_t) j * block ;
@@ -1080,59 +1429,26 @@ static Error_t eliminate (SpectralSolver_t *s, const Model_t *m, const Kernels_t
         const double *lower    = s->Lower    + (size_t) j * n ;
         const double *upper    = s->Upper    + ((size_t) j - 1) * n ;
 
-        int same = j > 1
-            && !memcmp (diagonal, diagonal - n,     sizeof (double) * (size_t) n)
+        same [j] =
+               !memcmp (diagonal, diagonal - n,     sizeof (double) * (size_t) n)
             && !memcmp (vertical, vertical - block, sizeof (double) * block)
             && !memcmp (along,    along    - nl,    sizeof (double) * (size_t) nl)
             && !memcmp (lower,    lower    - n,     sizeof (double) * (size_t) n)
             && !memcmp (upper,    upper    - n,     sizeof (double) * (size_t) n) ;
+    }
 
-        for (int k = 0 ; k < chunks ; k++)
-        {
-            Lanes_t **pivot = s->Pivot + (size_t) j * chunks + k ;
-            const Lanes_t *previous = j > 0 ? pivot [- chunks] : NULL ;
+    for (int k = 0 ; k < chunks && result == TDICE_SUCCESS ; k++)
+    {
+        int done = kernels->Eliminate (s, m, k, cosine, same, 1, W) ;
 
-            if (same && converged [k]) { *pivot = pivot [- chunks] ; continue ; }
+        if (done < 0) done = kernels->Eliminate (s, m, k, cosine, same, 0, W) ;
 
-            Lanes_t *P = *pivot = NEW (Lanes_t, block) ;
-            if (P == NULL) { result = TDICE_FAILURE ; break ; }
-            s->PivotStorage [s->NPivots++] = P ;
-
-            for (int c = 0 ; c < n ; c++)
-                for (int r = 0 ; r < n ; r++)
-                    for (int i = 0 ; i < LANES ; i++)
-                    {
-                        double value = vertical [c * n + r] ;
-                        if (r == c) value += diagonal [r] ;
-                        if (s->NComponents == 1 ? r == c : abs (r - c) == nl)
-                            value += along [r % nl] * cosine [k * LANES + i] ;
-                        if (previous)
-                            value -= lower [r] * previous [c * n + r][i] * upper [c] ;
-                        P [c * n + r][i] = value ;
-                    }
-
-            kernels->Invert (n, P) ;
-
-            double change = 0.0 ;
-
-            if (same)
-                for (int c = 0 ; c < n ; c++)
-                    for (int i = 0 ; i < LANES ; i++)
-                    {
-                        double scale = fabs (P [c * n + c][i]) ;
-                        for (int r = 0 ; r < n ; r++)
-                        {
-                            double d = fabs (P [c * n + r][i] - previous [c * n + r][i]) / scale ;
-                            if (!(d <= change)) change = d ;
-                        }
-                    }
-
-            converged [k] = same && change < PIVOT_TOLERANCE ;
-        }
+        if (done == 0) result = TDICE_FAILURE ;
     }
 
     free (cosine) ;
-    free (converged) ;
+    free (same) ;
+    free (W) ;
     return result ;
 }
 
@@ -2001,6 +2317,7 @@ void spectral_solver_destroy (SpectralSolver_t *s)
     free (s->Propagator) ; free (s->Rhs) ;
     free (s->Below) ;     free (s->Above) ;     free (s->PivotZ) ;
     free (s->Lines) ;     free (s->Storage) ;   free (s->Pivot) ;  free (s->PivotStorage) ;
+    free (s->Rank) ;      free (s->Limit) ;
     free (s->Lower) ;     free (s->Upper) ;     free (s->Delta) ;
     free (s->EdgeValue) ; free (s->EdgeForce) ; free (s->Reduced) ;
     free_model (&s->Model) ;
