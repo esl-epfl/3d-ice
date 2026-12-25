@@ -1245,68 +1245,17 @@ Error_t build_nonuniform_connections
 
 /******************************************************************************/
 
-Error_t thermal_data_build
+Error_t thermal_data_prepare
 (
     ThermalData_t      *tdata,
     StackElementList_t *stack_elements_list,
     Dimensions_t       *dimensions,
-    Analysis_t         *analysis,
-    MaterialList_t     *materials
+    Analysis_t         *analysis
 )
 {
     Error_t result ;
 
-    /// Present time consumption
-    struct timespec start, node1, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-
     set_openblas_threads () ;
-    set_parallel_cores(analysis->NumOfCores);
-
-    // re-evaluate the number of thermal grids
-    // update number of connections in non-uniform grid scenario
-    if (dimensions->NonUniform == 1)
-    {
-
-        update_number_of_cells (dimensions, stack_elements_list);
-        
-        ChipDimension_t (*position_info_ptr)[4] = malloc(dimensions->Grid.NCells * sizeof(ChipDimension_t[4]));
-        CellIndex_t layer_cell_record[dimensions->Grid.NLayers+1]; // record the end index of each layer in the position_info
-        dimensions->Cell_pointer = ( Non_uniform_cellListNode_t **)malloc(dimensions->Grid.NCells * sizeof ( Non_uniform_cellListNode_t *));
-
-        if (position_info_ptr == NULL || dimensions->Cell_pointer == NULL)
-        {
-            free (position_info_ptr);
-            free (dimensions->Cell_pointer) ;
-            dimensions->Cell_pointer = NULL;
-            return TDICE_FAILURE ;
-        }
-
-        memset(layer_cell_record, 0, sizeof layer_cell_record);
-        // 0: caculate surroding
-        // 1: TDICE_LAYER_BOTTOM_WALL, TDICE_LAYER_TOP_WALL, : they don't have connections in x and y directions
-        // 2: TDICE_LAYER_VWALL_CHANNEL (2RM), TDICE_LAYER_CHANNEL_2RM: they don't have connections in the x direction
-        // 3: TDICE_LAYER_VWALL_CHANNEL (pin) : it doesn't have connections in x and y directions
-        // 4: spreader
-        CellIndex_t layer_type_record[dimensions->Grid.NLayers+1];
-        memset(layer_type_record, 0, sizeof layer_type_record);
-        // get cell position for each cell and sace info to arrays position_info and layer_cell_record
-
-        get_cell_position(position_info_ptr, layer_cell_record, layer_type_record, stack_elements_list, dimensions, materials);
-        
-        // /// Present time consumption for test
-        // fprintf (stdout, "\n  (1.1) generate non-uniform cell took %.5f sec\n",
-        // ( (double)clock() - Time ) / CLOCKS_PER_SEC ) ;
-
-        result = build_nonuniform_connections
-            (layer_cell_record, layer_type_record, position_info_ptr, dimensions);
-        free(position_info_ptr);
-        if (result == TDICE_FAILURE)
-        {
-            fprintf (stderr, "Cannot build non-uniform cell connections\n");
-            return TDICE_FAILURE;
-        }
-    }
 
     tdata->Size = get_number_of_cells (dimensions) ;
 
@@ -1383,14 +1332,20 @@ Error_t thermal_data_build
 
         (&tdata->PowerGrid, &tdata->ThermalGrid, stack_elements_list, dimensions) ;
 
-    /// Present time consumption for test
-    //fprintf (stdout, "  (1.4) thermal_grid_fill + power_grid_fill took %.5f sec\n",
-    //    ( (double)clock() - Time1 ) / CLOCKS_PER_SEC ) ;
-    //test for time
-    // clock_t Time2 = clock() ;
+    return TDICE_SUCCESS ;
+}
 
+/******************************************************************************/
+
+static Error_t assemble_matrix
+(
+    ThermalData_t *tdata,
+    Dimensions_t  *dimensions,
+    Analysis_t    *analysis
+)
+{
     /* Alloc and fill the system matrix and builds the SLU wrapper */
-    result = system_matrix_build
+    Error_t result = system_matrix_build
 
         (&tdata->SM_A, tdata->Size, get_number_of_connections (dimensions), analysis->NumOfCores) ;
 
@@ -1419,6 +1374,110 @@ Error_t thermal_data_build
     if (analysis->AnalysisType == TDICE_ANALYSIS_TYPE_TRANSIENT)
 
         tdata->SM_A.ExpectedSolutions = 200 ;
+
+    return TDICE_SUCCESS ;
+}
+
+/******************************************************************************/
+
+Error_t thermal_data_factorize
+(
+    ThermalData_t *tdata,
+    Dimensions_t  *dimensions,
+    Analysis_t    *analysis
+)
+{
+    if (assemble_matrix (tdata, dimensions, analysis) == TDICE_FAILURE)
+
+        return TDICE_FAILURE ;
+
+    return do_factorization (&tdata->SM_A) ;
+}
+
+/******************************************************************************/
+
+Error_t thermal_data_build
+(
+    ThermalData_t      *tdata,
+    StackElementList_t *stack_elements_list,
+    Dimensions_t       *dimensions,
+    Analysis_t         *analysis,
+    MaterialList_t     *materials
+)
+{
+    Error_t result ;
+
+    /// Present time consumption
+    struct timespec start, node1, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    set_openblas_threads () ;
+    set_parallel_cores(analysis->NumOfCores);
+
+    // re-evaluate the number of thermal grids
+    // update number of connections in non-uniform grid scenario
+    if (dimensions->NonUniform == 1)
+    {
+
+        update_number_of_cells (dimensions, stack_elements_list);
+        
+        ChipDimension_t (*position_info_ptr)[4] = malloc(dimensions->Grid.NCells * sizeof(ChipDimension_t[4]));
+        CellIndex_t layer_cell_record[dimensions->Grid.NLayers+1]; // record the end index of each layer in the position_info
+        dimensions->Cell_pointer = ( Non_uniform_cellListNode_t **)malloc(dimensions->Grid.NCells * sizeof ( Non_uniform_cellListNode_t *));
+
+        if (position_info_ptr == NULL || dimensions->Cell_pointer == NULL)
+        {
+            free (position_info_ptr);
+            free (dimensions->Cell_pointer) ;
+            dimensions->Cell_pointer = NULL;
+            return TDICE_FAILURE ;
+        }
+
+        memset(layer_cell_record, 0, sizeof layer_cell_record);
+        // 0: caculate surroding
+        // 1: TDICE_LAYER_BOTTOM_WALL, TDICE_LAYER_TOP_WALL, : they don't have connections in x and y directions
+        // 2: TDICE_LAYER_VWALL_CHANNEL (2RM), TDICE_LAYER_CHANNEL_2RM: they don't have connections in the x direction
+        // 3: TDICE_LAYER_VWALL_CHANNEL (pin) : it doesn't have connections in x and y directions
+        // 4: spreader
+        CellIndex_t layer_type_record[dimensions->Grid.NLayers+1];
+        memset(layer_type_record, 0, sizeof layer_type_record);
+        // get cell position for each cell and sace info to arrays position_info and layer_cell_record
+
+        get_cell_position(position_info_ptr, layer_cell_record, layer_type_record, stack_elements_list, dimensions, materials);
+        
+        // /// Present time consumption for test
+        // fprintf (stdout, "\n  (1.1) generate non-uniform cell took %.5f sec\n",
+        // ( (double)clock() - Time ) / CLOCKS_PER_SEC ) ;
+
+        result = build_nonuniform_connections
+            (layer_cell_record, layer_type_record, position_info_ptr, dimensions);
+        free(position_info_ptr);
+        if (result == TDICE_FAILURE)
+        {
+            fprintf (stderr, "Cannot build non-uniform cell connections\n");
+            return TDICE_FAILURE;
+        }
+    }
+
+    result = thermal_data_prepare (tdata, stack_elements_list, dimensions, analysis) ;
+
+    if (result == TDICE_FAILURE)
+
+        return TDICE_FAILURE ;
+
+    power_grid_fill_capacities (&tdata->PowerGrid, &tdata->ThermalGrid, dimensions) ;
+
+    /// Present time consumption for test
+    //fprintf (stdout, "  (1.4) thermal_grid_fill + power_grid_fill took %.5f sec\n",
+    //    ( (double)clock() - Time1 ) / CLOCKS_PER_SEC ) ;
+    //test for time
+    // clock_t Time2 = clock() ;
+
+    result = assemble_matrix (tdata, dimensions, analysis) ;
+
+    if (result == TDICE_FAILURE)
+
+        return TDICE_FAILURE ;
 
     //String_t temp = "Matrix_A.txt" ;
     //system_matrix_print (tdata->SM_A, temp) ;
@@ -1478,7 +1537,11 @@ void thermal_data_destroy (ThermalData_t *tdata)
     thermal_grid_destroy (&tdata->ThermalGrid) ;
     power_grid_destroy   (&tdata->PowerGrid) ;
 
-    system_matrix_destroy (&tdata->SM_A) ;
+    // The matrix is not built if only the outputs are simulated
+
+    if (tdata->SM_A.ColumnPointers != NULL)
+
+        system_matrix_destroy (&tdata->SM_A) ;
 
     Destroy_SuperMatrix_Store (&tdata->SLUMatrix_B) ;
 
@@ -1735,6 +1798,33 @@ SimResult_t emulate_slot
 
 /******************************************************************************/
 
+SimResult_t solve_steady_state (ThermalData_t *tdata, Dimensions_t *dimensions)
+{
+    fill_system_vector_steady (dimensions, tdata->Temperatures, tdata->PowerGrid.Sources) ;
+
+    // String_t temp = "Vector_b.txt" ;
+    // Vector_b_print (tdata->Temperatures, dimensions->Grid.NCells, temp) ;
+
+    Error_t res;
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    res = solve_sparse_linear_system (&tdata->SM_A, &tdata->SLUMatrix_B) ;
+
+    // Time consumption for solving the equation
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    fprintf (stdout, "Solve took %.5f sec\n",
+        (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9 ) ;
+
+    if (res != TDICE_SUCCESS)
+
+        return TDICE_SOLVER_ERROR ;
+
+    return TDICE_END_OF_SIMULATION ;
+}
+
+/******************************************************************************/
+
 SimResult_t emulate_steady
 (
     ThermalData_t  *tdata,
@@ -1766,27 +1856,7 @@ SimResult_t emulate_steady
         return TDICE_END_OF_SIMULATION ;
     }
 
-    fill_system_vector_steady (dimensions, tdata->Temperatures, tdata->PowerGrid.Sources) ;
-
-    // String_t temp = "Vector_b.txt" ;
-    // Vector_b_print (tdata->Temperatures, dimensions->Grid.NCells, temp) ;
-
-    Error_t res;
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-
-    res = solve_sparse_linear_system (&tdata->SM_A, &tdata->SLUMatrix_B) ;
-
-    // Time consumption for solving the equation
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    fprintf (stdout, "Solve took %.5f sec\n",
-        (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9 ) ;
-
-    if (res != TDICE_SUCCESS)
-
-        return TDICE_SOLVER_ERROR ;
-
-    return TDICE_END_OF_SIMULATION ;
+    return solve_steady_state (tdata, dimensions) ;
 }
 
 /******************************************************************************/

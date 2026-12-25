@@ -42,15 +42,13 @@
 #include <string.h>
 #include <cblas.h>
 
-#include "spectral_solver.h"
+#include "spectral_internal.h"
 
 extern void dgetrf_
     (const int *m, const int *n, double *a, const int *lda, int *ipiv, int *info) ;
 extern void dgetri_
     (const int *n, double *a, const int *lda, const int *ipiv, double *work,
      const int *lwork, int *info) ;
-
-#define FORCE_INLINE static inline __attribute__((always_inline))
 
 /* Refinement stops when the estimated error is below TOLERANCE * |x| */
 #define TOLERANCE      1e-13
@@ -62,96 +60,9 @@ extern void dgetri_
 /* Pivots along S are considered equal below this relative difference */
 #define PIVOT_TOLERANCE 1e-15
 
-#define MAX_OFFSETS 16          /* distinct diagonals of the matrix        */
-#define LANES       8           /* frequencies processed together          */
-#define MAX_BLOCK   64          /* layers x components                     */
-#define MAX_DENSE   600         /* largest order of the dense correction   */
-#define KRYLOV      40          /* iterations of the iterative correction  */
-
-typedef double Lanes_t __attribute__((vector_size (LANES * sizeof (double)))) ;
-
-/* Points along the direction of the transform that share the same coefficients
- * (one component, or two if walls and channels alternate). Points are paired
- * with their mirror image: even frequencies only see the sum of the two, odd
- * ones the difference. This halves the cost of the transforms. */
-
-typedef struct
-{
-    int     Start, Step, Count ;
-    int     Half [2] ;          /* number of pairs for even / odd frequencies */
-    double *Forward [2] ;       /* Half x frequencies */
-    double *Inverse [2] ;       /* Half x frequencies */
-
-} Component_t ;
-
-struct SpectralSolver_t
-{
-    int      Layers, Rows, Columns ;
-    size_t   Size ;
-
-    /* The original matrix by diagonals. Coefficients are stored by lines of
-     * cells with the same layer and row, and equal lines are stored once. */
-
-    int      NOffsets ;
-    long     Offset [MAX_OFFSETS] ;
-    double **Lines ;            /* [line x NOffsets], NULL if zero */
-    double **Storage ;          /* distinct lines */
-    int      NStorage ;
-
-    /* Transform along T, block tridiagonal systems along S */
-
-    int      AlongRows ;        /* T = rows, S = columns. Otherwise the opposite */
-    int      NT, NS ;
-    int      NComponents ;
-    int      NBlock ;           /* layers x components */
-    int      Frequencies, Even ;/* even frequencies come first */
-    int      Stride ;           /* frequencies, padded */
-    Component_t Component [2] ;
-
-    /* Coefficients along S: [S x NBlock] */
-
-    double  *Lower, *Upper ;
-
-    /* Inverses of the pivot blocks [NS x groups of LANES frequencies]. Equal
-     * ones are stored once */
-
-    Lanes_t **Pivot ;
-    Lanes_t **PivotStorage ;
-    int       NPivots ;
-
-    /* If the coefficients are constant along S too: transform along S, and then
-     * tridiagonal systems along the layers */
-
-    int      Separable ;
-    double  *ForwardS [2] ;     /* Half x Half, even and odd frequencies */
-    double  *InverseS [2] ;
-    double  *Below, *Above ;    /* [Layers] */
-    double  *PivotZ ;           /* inverses of the pivots [Layers x NS x Stride] */
-
-    /* Solution after many steps at once: matrices [NS x groups][Layers x Layers] */
-
-    Lanes_t *Propagator ;
-
-    /* Correction of the first and last interface: Delta [layers x S] */
-
-    int      Corrected ;
-    double  *Delta ;
-    double  *EdgeValue ;        /* [NComponents x Stride] */
-    double  *EdgeForce ;        /* [NComponents x Stride] */
-    double  *Dense [2] ;        /* inverse of the Woodbury matrix, or NULL */
-
-    /* Work space */
-
-    double  *Padded, *Solution, *Residual, *Rhs ;
-    double  *Folded [2], *Modes, *Modes2 ;
-    double  *Reduced ;
-
-    double   Rate ;
-} ;
-
 /******************************************************************************/
 
-static void *alloc_zero (size_t count, size_t size)
+void *spectral_alloc (size_t count, size_t size)
 {
     void *pointer = NULL ;
     size_t bytes = (count * size + 127u) & ~(size_t) 63u ;
@@ -160,8 +71,6 @@ static void *alloc_zero (size_t count, size_t size)
 
     return memset (pointer, 0, bytes) ;
 }
-
-#define NEW(type, count) ((type *) alloc_zero ((size_t) (count), sizeof (type)))
 
 /******************************************************************************/
 /*                                  Kernels                                   */
@@ -505,7 +414,7 @@ FORCE_INLINE void condense_body
                 {
                     Lanes_t t = wall * x [i] + fluid * x [nl + i] ;
                     double sum [2] = {0.0, 0.0} ;
-                    for (int q = 0 ; q < LANES ; q++) sum [k * LANES + q >= s->Even] += t [q] ;
+                    for (int q = 0 ; q < LANES ; q++) sum [k * LANES + q >= s->Odd] += t [q] ;
                     even [column + (size_t) i * ns + j] += sum [0] ;
                     odd  [column + (size_t) i * ns + j] += sum [1] ;
                 }
@@ -651,6 +560,55 @@ FORCE_INLINE void unmirror_body (int n, int stride, const double *restrict in, d
         memcpy (out + (size_t) odd * stride, in + (size_t) odd * stride, sizeof (double) * (size_t) stride) ;
 }
 
+/* r = b - A x in the transformed space, without the correction of the first and
+ * last interface. Vectors are [NBlock x NS x Stride] */
+
+FORCE_INLINE void modal_residual_body
+    (const SpectralSolver_t *s, const double *cosine, const double *side,
+     const double *restrict b, const double *restrict x, double *restrict r)
+{
+    int n = s->NBlock, nl = s->Layers, ns = s->NS, stride = s->Stride ;
+    size_t block = (size_t) ns * stride ;
+
+    for (int i = 0 ; i < n ; i++)
+        for (int j = 0 ; j < ns ; j++)
+        {
+            /* the lines of a separable problem are frequencies along S */
+
+            int line = s->Separable ? 2 : j ;
+            size_t first = i * block + (size_t) j * stride ;
+            const double *vertical = s->Model.Vertical + (size_t) line * n * n + i ;
+            const double *self = x + first ;
+            const double *other = s->NComponents == 1 ? self : x + (size_t) ((i + nl) % n) * block + (size_t) j * stride ;
+            double *restrict out = r + first ;
+            double diagonal = s->Model.Diagonal [line * n + i] ;
+            double along    = s->Model.Along    [line * nl + i % nl] ;
+
+            if (s->Separable) diagonal += s->Upper [line * n + i] * side [j] ;
+
+            #pragma omp simd
+            for (int k = 0 ; k < stride ; k++)
+                out [k] = b [first + k] - diagonal * self [k] - along * cosine [k] * other [k] ;
+
+            for (int c = 0 ; c < n ; c++)
+            {
+                double value = vertical [c * n] ;
+                const double *v = x + c * block + (size_t) j * stride ;
+                if (value == 0.0) continue ;
+                #pragma omp simd
+                for (int k = 0 ; k < stride ; k++) out [k] -= value * v [k] ;
+            }
+            for (int d = -1 ; d <= 1 ; d += 2)
+            {
+                if (s->Separable || j + d < 0 || j + d >= ns) continue ;
+                double value = (d < 0 ? s->Lower : s->Upper) [j * n + i] ;
+                const double *v = self + d * stride ;
+                #pragma omp simd
+                for (int k = 0 ; k < stride ; k++) out [k] -= value * v [k] ;
+            }
+        }
+}
+
 /* The kernels are compiled for several instruction sets and the best one is
  * selected at run time, so that the binary remains portable. */
 
@@ -667,6 +625,8 @@ typedef struct
     void (*Propagate)   (const SpectralSolver_t *, double *restrict) ;
     void (*Mirror)      (int, int, const double *restrict, double *restrict) ;
     void (*Unmirror)    (int, int, const double *restrict, double *restrict) ;
+    void (*ModalResidual) (const SpectralSolver_t *, const double *, const double *,
+                           const double *restrict, const double *restrict, double *restrict) ;
 
 } Kernels_t ;
 
@@ -701,11 +661,16 @@ typedef struct
     attributes static void unmirror_##suffix                                          \
         (int n, int stride, const double *restrict in, double *restrict out)          \
     { unmirror_body (n, stride, in, out) ; }                                          \
+    attributes static void modal_residual_##suffix                                    \
+        (const SpectralSolver_t *s, const double *cosine, const double *side,         \
+         const double *restrict b, const double *restrict x, double *restrict r)      \
+    { modal_residual_body (s, cosine, side, b, x, r) ; }                              \
     static const Kernels_t kernels_##suffix =                                         \
     {                                                                                 \
         residual_##suffix, fold_##suffix, unfold_##suffix, invert_##suffix,           \
         tridiagonal_##suffix, condense_##suffix, vertical_##suffix,                   \
-        power_##suffix, propagate_##suffix, mirror_##suffix, unmirror_##suffix                                            \
+        power_##suffix, propagate_##suffix, mirror_##suffix, unmirror_##suffix,        \
+        modal_residual_##suffix                                                       \
     } ;
 
 KERNELS (generic, )
@@ -801,16 +766,6 @@ static Error_t read_matrix
     free (dense) ;
     return result ;
 }
-
-/* Coefficients of the transformed problem before the elimination */
-
-typedef struct
-{
-    double *Diagonal ;      /* [NS x NBlock] */
-    double *Vertical ;      /* [NS x NBlock x NBlock], by columns */
-    double *Along ;         /* [NS x Layers], coupling along T */
-
-} Model_t ;
 
 /* Destination of each diagonal of the matrix */
 
@@ -955,7 +910,7 @@ static int fit_model (SpectralSolver_t *s, Model_t *m)
 
 /* Value of a frequency in a point of the direction T */
 
-static double wave (const SpectralSolver_t *s, int frequency, int t)
+double spectral_wave (const SpectralSolver_t *s, int frequency, int t)
 {
     double angle = s->NComponents == 1
                    ? M_PI * frequency * (t + 0.5) / s->NT
@@ -963,9 +918,13 @@ static double wave (const SpectralSolver_t *s, int frequency, int t)
     return cos (angle) ;
 }
 
-static int frequency_at (const SpectralSolver_t *s, int position)
+int spectral_frequency (const SpectralSolver_t *s, int position)
 {
-    return position < s->Even ? 2 * position : 2 * (position - s->Even) + 1 ;
+    if (position < s->Even) return 2 * position ;
+
+    position -= s->Odd ;
+
+    return position >= 0 && position < s->Frequencies - s->Even ? 2 * position + 1 : 0 ;
 }
 
 static Error_t build_transforms (SpectralSolver_t *s)
@@ -991,7 +950,7 @@ static Error_t build_transforms (SpectralSolver_t *s)
                 double sum = 0.0 ;
                 for (int j = 0 ; j < q->Count ; j++)
                 {
-                    double w = wave (s, frequency, q->Start + j * q->Step) ;
+                    double w = spectral_wave (s, frequency, q->Start + j * q->Step) ;
                     int half_cell = s->NComponents == 2 && c == 0 && (j == 0 || j == q->Count - 1) ;
                     sum += (half_cell ? 0.5 : 1.0) * w * w ;
                 }
@@ -1002,14 +961,14 @@ static Error_t build_transforms (SpectralSolver_t *s)
 
                 for (int j = 0 ; j < half ; j++)
                 {
-                    double w = wave (s, frequency, q->Start + j * q->Step) ;
+                    double w = spectral_wave (s, frequency, q->Start + j * q->Step) ;
                     f [j * count + k] = scale * w ;
                     b [j * count + k] = scale == 0.0 ? 0.0 : w ;
                 }
                 if (s->Corrected && q->Start < 2)
                 {
-                    int position = parity * s->Even + k ;
-                    double w = scale == 0.0 ? 0.0 : wave (s, frequency, q->Start) ;
+                    int position = parity * s->Odd + k ;
+                    double w = scale == 0.0 ? 0.0 : spectral_wave (s, frequency, q->Start) ;
                     double sign = c == 0 ? 1.0 : -1.0 ;
                     s->EdgeValue [(size_t) c * s->Stride + position] = sign * w ;
                     s->EdgeForce [(size_t) c * s->Stride + position] = sign * 2.0 * scale * w ;
@@ -1035,7 +994,7 @@ static void transform_forward (SpectralSolver_t *s, const Kernels_t *kernels)
 
         for (int p = 0 ; p < 2 ; p++)
         {
-            double *out = modes + p * s->Even ;
+            double *out = modes + p * s->Odd ;
             int half = q->Half [p] ;
 
             if (!s->AlongRows)
@@ -1067,7 +1026,7 @@ static Progress_t transform_backward (SpectralSolver_t *s, const Kernels_t *kern
 
         for (int p = 0 ; p < 2 ; p++)
         {
-            const double *in = modes + p * s->Even ;
+            const double *in = modes + p * s->Odd ;
             int half = q->Half [p] ;
 
             if (!s->AlongRows)
@@ -1107,7 +1066,7 @@ static Error_t eliminate (SpectralSolver_t *s, const Model_t *m, const Kernels_t
     if (!cosine || !converged) { free (cosine) ; free (converged) ; return TDICE_FAILURE ; }
     for (int k = 0 ; k < s->Stride ; k++)
     {
-        int frequency = frequency_at (s, k < s->Frequencies ? k : 0) ;
+        int frequency = spectral_frequency (s, k) ;
         cosine [k] = 2.0 * cos (M_PI * frequency / (s->NComponents == 1 ? s->NT : s->NT - 1)) ;
     }
 
@@ -1250,6 +1209,15 @@ static Error_t build_separable
 
     const double *vertical = m->Vertical + 2 * (size_t) nl * nl ;
 
+    double *rest = NEW (double, (size_t) ns * stride), *wave_t = NEW (double, stride) ;
+    if (rest == NULL || wave_t == NULL) { free (rest) ; free (wave_t) ; return TDICE_FAILURE ; }
+
+    for (int k = 0 ; k < stride ; k++)
+    {
+        double wave = sin (0.5 * M_PI * spectral_frequency (s, k) / s->NT) ;
+        wave_t [k] = wave * wave ;
+    }
+
     for (int l = 0 ; l < nl ; l++)
     {
         double side = s->Upper [2 * nl + l], along = m->Along [2 * nl + l] ;
@@ -1258,24 +1226,40 @@ static Error_t build_separable
         s->Below [l] = l > 0      ? vertical [(l - 1) * nl + l] : 0.0 ;
         s->Above [l] = l < nl - 1 ? vertical [(l + 1) * nl + l] : 0.0 ;
 
-        double coupling = l > 0 ? s->Below [l] * s->Above [l - 1] : 0.0 ;
+        double below = s->Below [l], above = s->Above [l] ;
+
+        /* The diagonal minus the conductances is much smaller than both, and it
+         * decides the slowest changes. The pivot is written as
+         *
+         *    pivot = rest - above     rest = excess - below rest' / pivot'
+         *
+         * where ' is the layer below, and excess is the sum of the row for that
+         * frequency. All the terms are positive: no digits are lost. */
+
+        double excess = (double) (  (long double) diagonal + below + above
+                                  + 2.0L * side + 2.0L * along) ;
 
         double *pivot = s->PivotZ + (size_t) l * ns * stride ;
 
         for (int j = 0 ; j < ns ; j++)
         {
             int fs = j < counts [0] ? 2 * j : 2 * (j - counts [0]) + 1 ;
-            double base = diagonal + 2.0 * side * cos (M_PI * fs / ns) ;
+            double wave_s = sin (0.5 * M_PI * fs / ns) ;
+            double base   = excess - 4.0 * side * wave_s * wave_s ;
 
-            for (int k = 0 ; k < stride ; k++, pivot++)
+            #pragma omp simd
+            for (int k = 0 ; k < stride ; k++)
             {
-                int ft = frequency_at (s, k < s->Frequencies ? k : 0) ;
-                double value = base + 2.0 * along * cos (M_PI * ft / s->NT) ;
-                if (l > 0) value -= coupling * pivot [- (long) ns * stride] ;
-                *pivot = 1.0 / value ;
+                double value = base - 4.0 * along * wave_t [k] ;
+                if (l > 0) value -= below * rest [j * stride + k] * pivot [k - (long) ns * stride] ;
+                rest [j * stride + k] = value ;
+                pivot [k] = 1.0 / (value - above) ;
             }
+            pivot += stride ;
         }
     }
+    free (rest) ;
+    free (wave_t) ;
     s->Separable = 1 ;
 
     if (steps == 0) return TDICE_SUCCESS ;
@@ -1299,7 +1283,7 @@ static Error_t build_separable
         {
             for (int i = 0 ; i < LANES ; i++)
             {
-                int ft = frequency_at (s, k + i < s->Frequencies ? k + i : 0) ;
+                int ft = spectral_frequency (s, k + i) ;
                 double ct = 2.0 * cos (M_PI * ft / s->NT) ;
 
                 for (int l = 0 ; l < nl ; l++)
@@ -1333,33 +1317,39 @@ static int uniform_rates (const SpectralSolver_t *s, const double *rates)
     return 1 ;
 }
 
-static void solve_separable (SpectralSolver_t *s, const Kernels_t *kernels)
+/* Transforms of a layer along S. in is overwritten by the result */
+
+static void transform_side
+    (SpectralSolver_t *s, const Kernels_t *kernels, int inverse, double *in, double *out)
 {
     int ns = s->NS, stride = s->Stride, counts [2] = {(ns + 1) / 2, ns / 2} ;
-    size_t layer = (size_t) ns * stride, second = (size_t) counts [0] * stride ;
+    size_t second = (size_t) counts [0] * stride ;
+
+    if (!inverse) kernels->Mirror (ns, stride, in, out) ;
+
+    double *from = inverse ? in : out, *to = inverse ? out : in ;
+    double **matrix = inverse ? s->InverseS : s->ForwardS ;
+
+    for (int p = 0 ; p < 2 ; p++)
+        cblas_dgemm (CblasRowMajor, CblasNoTrans, CblasNoTrans, counts [p], stride, counts [p],
+                     1.0, matrix [p], counts [p], from + p * second, stride,
+                     0.0, to + p * second, stride) ;
+
+    if (inverse) kernels->Unmirror (ns, stride, out, in) ;
+}
+
+static void solve_separable (SpectralSolver_t *s, const Kernels_t *kernels)
+{
+    size_t layer = (size_t) s->NS * s->Stride ;
 
     for (int l = 0 ; l < s->Layers ; l++)
-    {
-        double *in = s->Modes + l * layer, *out = s->Modes2 ;
-        kernels->Mirror (ns, stride, in, out) ;
-        for (int p = 0 ; p < 2 ; p++)
-            cblas_dgemm (CblasRowMajor, CblasNoTrans, CblasNoTrans, counts [p], stride, counts [p],
-                         1.0, s->ForwardS [p], counts [p], out + p * second, stride,
-                         0.0, in + p * second, stride) ;
-    }
+        transform_side (s, kernels, 0, s->Modes + l * layer, s->Modes2) ;
 
     if (s->Propagator != NULL) kernels->Propagate (s, s->Modes) ;
     else                       kernels->Vertical  (s, s->Modes) ;
 
     for (int l = 0 ; l < s->Layers ; l++)
-    {
-        double *in = s->Modes + l * layer, *out = s->Modes2 ;
-        for (int p = 0 ; p < 2 ; p++)
-            cblas_dgemm (CblasRowMajor, CblasNoTrans, CblasNoTrans, counts [p], stride, counts [p],
-                         1.0, s->InverseS [p], counts [p], in + p * second, stride,
-                         0.0, out + p * second, stride) ;
-        kernels->Unmirror (ns, stride, out, in) ;
-    }
+        transform_side (s, kernels, 1, s->Modes + l * layer, s->Modes2) ;
 }
 
 /******************************************************************************/
@@ -1389,7 +1379,7 @@ static void edge_values (const SpectralSolver_t *s, const double *V, double *y)
         #pragma omp simd reduction(+:even)
         for (int k = 0 ; k < s->Even ; k++) even += a [k] * wall [k] + b [k] * fluid [k] ;
         #pragma omp simd reduction(+:odd)
-        for (int k = s->Even ; k < s->Frequencies ; k++) odd += a [k] * wall [k] + b [k] * fluid [k] ;
+        for (int k = s->Odd ; k < s->Stride ; k++) odd += a [k] * wall [k] + b [k] * fluid [k] ;
 
         y [i]            = even ;
         y [unknowns + i] = odd ;
@@ -1412,7 +1402,7 @@ static void edge_forces (const SpectralSolver_t *s, const double *y, double *V)
         #pragma omp simd
         for (int k = 0 ; k < s->Even ; k++) { wall [k] = a [k] * even ; fluid [k] = b [k] * even ; }
         #pragma omp simd
-        for (int k = s->Even ; k < s->Frequencies ; k++) { wall [k] = a [k] * odd ; fluid [k] = b [k] * odd ; }
+        for (int k = s->Odd ; k < s->Stride ; k++) { wall [k] = a [k] * odd ; fluid [k] = b [k] * odd ; }
     }
 }
 
@@ -1557,23 +1547,28 @@ static Error_t solve_modes (SpectralSolver_t *s, const Kernels_t *kernels)
 
 /******************************************************************************/
 
-/* Prepares sizes and components for one of the supported structures */
+static void free_model (Model_t *m)
+{
+    free (m->Diagonal) ;
+    free (m->Vertical) ;
+    free (m->Along) ;
+    m->Diagonal = m->Vertical = m->Along = NULL ;
+}
 
-static Error_t select_structure (SpectralSolver_t *s, int along_rows, int components, Model_t *m)
+static void set_sizes (SpectralSolver_t *s, int along_rows, int components)
 {
     s->AlongRows   = along_rows ;
     s->NT          = along_rows ? s->Rows : s->Columns ;
     s->NS          = along_rows ? s->Columns : s->Rows ;
     s->NComponents = components ;
     s->NBlock      = s->Layers * components ;
-    s->Corrected   = 0 ;
 
-    if (s->NT < 8 || s->NS < 2 || s->NBlock > MAX_BLOCK) return TDICE_FAILURE ;
-    if (components == 2 && s->NT % 2 == 0)               return TDICE_FAILURE ;
+    /* With two components even and odd frequencies are in distinct groups */
 
     s->Frequencies = components == 1 ? s->NT : (s->NT - 1) / 2 + 1 ;
     s->Even        = (s->Frequencies + 1) / 2 ;
-    s->Stride      = (s->Frequencies + LANES - 1) / LANES * LANES ;
+    s->Odd         = components == 1 ? s->Even : (s->Even + LANES - 1) / LANES * LANES ;
+    s->Stride      = (s->Odd + s->Frequencies - s->Even + LANES - 1) / LANES * LANES ;
 
     for (int c = 0 ; c < components ; c++)
     {
@@ -1584,11 +1579,23 @@ static Error_t select_structure (SpectralSolver_t *s, int along_rows, int compon
         q->Half [0] = (q->Count + 1) / 2 ;
         q->Half [1] = q->Count / 2 ;
     }
+}
+
+/* Prepares sizes and components for one of the supported structures */
+
+static Error_t select_structure (SpectralSolver_t *s, int along_rows, int components, Model_t *m)
+{
+    set_sizes (s, along_rows, components) ;
+
+    s->Corrected = 0 ;
+
+    if (s->NT < 8 || s->NS < 2 || s->NBlock > MAX_BLOCK) return TDICE_FAILURE ;
+    if (components == 2 && s->NT % 2 == 0)               return TDICE_FAILURE ;
 
     size_t n = (size_t) s->NBlock, ns = (size_t) s->NS ;
 
     free (s->Lower) ; free (s->Upper) ; free (s->Delta) ;
-    free (m->Diagonal) ; free (m->Vertical) ; free (m->Along) ;
+    free_model (m) ;
     s->Lower    = NEW (double, ns * n) ;
     s->Upper    = NEW (double, ns * n) ;
     s->Delta    = NEW (double, ns * n) ;
@@ -1678,9 +1685,7 @@ static SpectralSolver_t *create
             ok = build_dense (s, kernels) == TDICE_SUCCESS ;
     }
 
-    free (model.Diagonal) ;
-    free (model.Vertical) ;
-    free (model.Along) ;
+    free_model (&model) ;
 
     if (!ok)
     {
@@ -1727,6 +1732,221 @@ SpectralSolver_t *spectral_propagator_create
 
     return create (layers, rows, columns, column_pointers, row_indices, values,
                    1, rates, steps) ;
+}
+
+/******************************************************************************/
+/*                             Model from a twin                              */
+/******************************************************************************/
+
+int spectral_twin_size (int size)
+{
+    return size < 10 ? size : 8 + size % 2 ;
+}
+
+/* Line of the twin that corresponds to the line j of the whole grid */
+
+static int twin_line (int j, int size, int twin)
+{
+    return j < 2 ? j : j >= size - 2 ? twin - (size - j) : 2 + j % 2 ;
+}
+
+static double *repeat_lines (double *source, int size, int twin, size_t width)
+{
+    double *lines = source ? NEW (double, (size_t) size * width) : NULL ;
+
+    for (int j = 0 ; j < size && lines != NULL ; j++)
+
+        memcpy (lines + (size_t) j * width,
+                source + (size_t) twin_line (j, size, twin) * width, sizeof (double) * width) ;
+
+    free (source) ;
+    return lines ;
+}
+
+static Error_t enlarge (SpectralSolver_t *s, Model_t *m, int rows, int columns)
+{
+    int    twin = s->NS, nl = s->Layers ;
+    size_t n = (size_t) s->NBlock ;
+
+    /* The inner lines must be the same, or alternate between two values */
+
+    for (int j = 2 ; j < twin - 2 ; j++)
+    {
+        size_t a = (size_t) j, b = (size_t) twin_line (j, twin + 2, twin) ;
+
+        if (   memcmp (m->Diagonal + a * n, m->Diagonal + b * n, sizeof (double) * n)
+            || memcmp (m->Vertical + a * n * n, m->Vertical + b * n * n, sizeof (double) * n * n)
+            || memcmp (m->Along + a * (size_t) nl, m->Along + b * (size_t) nl, sizeof (double) * (size_t) nl)
+            || memcmp (s->Lower + a * n, s->Lower + b * n, sizeof (double) * n)
+            || memcmp (s->Upper + a * n, s->Upper + b * n, sizeof (double) * n)) return TDICE_FAILURE ;
+
+        for (int l = 0 ; l < nl ; l++)
+            if (s->Delta [(size_t) l * twin + a] != s->Delta [(size_t) l * twin + b]) return TDICE_FAILURE ;
+    }
+
+    s->Rows    = rows ;
+    s->Columns = columns ;
+    s->Size    = (size_t) nl * rows * columns ;
+    set_sizes (s, s->AlongRows, s->NComponents) ;
+
+    int     ns    = s->NS ;
+    double *delta = NEW (double, (size_t) ns * n) ;
+
+    m->Diagonal = repeat_lines (m->Diagonal, ns, twin, n) ;
+    m->Vertical = repeat_lines (m->Vertical, ns, twin, n * n) ;
+    m->Along    = repeat_lines (m->Along,    ns, twin, (size_t) nl) ;
+    s->Lower    = repeat_lines (s->Lower,    ns, twin, n) ;
+    s->Upper    = repeat_lines (s->Upper,    ns, twin, n) ;
+
+    for (int i = 0 ; i < nl * ns && delta != NULL ; i++)
+
+        delta [i] = s->Delta [i / ns * twin + twin_line (i % ns, ns, twin)] ;
+
+    free (s->Delta) ;
+    s->Delta = delta ;
+
+    return m->Diagonal && m->Vertical && m->Along && s->Lower && s->Upper && delta
+           ? TDICE_SUCCESS : TDICE_FAILURE ;
+}
+
+SpectralSolver_t *spectral_model_create
+(
+    CellIndex_t                layers,
+    CellIndex_t                rows,
+    CellIndex_t                columns,
+    CellIndex_t                twin_rows,
+    CellIndex_t                twin_columns,
+    const LUIndex_t           *column_pointers,
+    const LUIndex_t           *row_indices,
+    const SystemMatrixCoeff_t *values,
+    int                        solutions
+)
+{
+    if (   layers < 1 || twin_rows < 4 || twin_columns < 4
+        || (uint64_t) layers * rows * columns > INT32_MAX / 8) return NULL ;
+
+    SpectralSolver_t *s = NEW (SpectralSolver_t, 1) ;
+    if (s == NULL) return NULL ;
+
+    const Kernels_t *kernels = select_kernels () ;
+
+    s->Layers  = (int) layers ;
+    s->Rows    = (int) twin_rows ;
+    s->Columns = (int) twin_columns ;
+    s->Size    = (size_t) layers * twin_rows * twin_columns ;
+
+    int first = rows < columns ;
+    int ok = read_matrix (s, column_pointers, row_indices, values) == TDICE_SUCCESS
+        && (   select_structure (s, first,  1, &s->Model) == TDICE_SUCCESS
+            || select_structure (s, !first, 1, &s->Model) == TDICE_SUCCESS
+            || select_structure (s, 0,      2, &s->Model) == TDICE_SUCCESS) ;
+
+    /* The matrix of the twin is no longer needed */
+
+    for (int i = 0 ; i < s->NStorage ; i++) free (s->Storage [i]) ;
+    free (s->Storage) ;
+    free (s->Lines) ;
+    s->Storage  = NULL ;
+    s->Lines    = NULL ;
+    s->NStorage = 0 ;
+
+    int separable = ok && fit_separable (s, &s->Model) ;
+
+    if (ok) ok = enlarge (s, &s->Model, (int) rows, (int) columns) == TDICE_SUCCESS ;
+
+    if (ok)
+    {
+        size_t lines = (size_t) s->Layers * s->NS ;
+        size_t total = (size_t) s->NBlock * s->NS * s->Stride ;
+        size_t half  = (size_t) s->NS * (size_t) s->Component [0].Half [0] ;
+
+        s->EdgeValue  = NEW (double, 2 * (size_t) s->Stride) ;
+        s->EdgeForce  = NEW (double, 2 * (size_t) s->Stride) ;
+        s->Folded [0] = NEW (double, half) ;
+        s->Folded [1] = NEW (double, half) ;
+        s->Modes      = NEW (double, total) ;
+        s->Modes2     = s->Corrected ? NEW (double, total) : NEW (double, (size_t) s->NS * s->Stride) ;
+        s->Reduced    = NEW (double, 4 * lines) ;
+
+        ok =   s->EdgeValue && s->EdgeForce && s->Folded [0] && s->Folded [1]
+            && s->Modes && s->Modes2 && s->Reduced
+            && build_transforms (s) == TDICE_SUCCESS
+            && (separable ? build_separable (s, &s->Model, NULL, 0, kernels)
+                          : eliminate (s, &s->Model, kernels)) == TDICE_SUCCESS ;
+
+        if (ok && s->Corrected && solutions > 1 && lines <= MAX_DENSE)
+            ok = build_dense (s, kernels) == TDICE_SUCCESS ;
+    }
+
+    if (!ok)
+    {
+        spectral_solver_destroy (s) ;
+        return NULL ;
+    }
+    return s ;
+}
+
+/* The transforms work on all the layers: here on a copy of the solver with only
+ * one layer, that shares everything else. */
+
+void spectral_forward_layer (SpectralSolver_t *s, double *field, double *modes)
+{
+    const Kernels_t *kernels = select_kernels () ;
+    SpectralSolver_t view = *s ;
+
+    view.Layers   = 1 ;
+    view.Residual = field ;
+    view.Modes    = modes ;
+
+    transform_forward (&view, kernels) ;
+
+    if (s->Separable) transform_side (s, kernels, 0, modes, s->Modes2) ;
+}
+
+void spectral_backward_layer (SpectralSolver_t *s, double *modes, double *field)
+{
+    const Kernels_t *kernels = select_kernels () ;
+    SpectralSolver_t view = *s ;
+
+    if (s->Separable) transform_side (s, kernels, 1, modes, s->Modes2) ;
+
+    view.Layers   = 1 ;
+    view.Solution = field ;
+    view.Modes    = modes ;
+
+    transform_backward (&view, kernels) ;
+}
+
+Error_t spectral_solve_modes (SpectralSolver_t *s)
+{
+    return solve_modes (s, select_kernels ()) ;
+}
+
+void spectral_residual_modes
+    (SpectralSolver_t *s, const double *b, const double *x, double *residual)
+{
+    double cosine [s->Stride], side [s->NS] ;
+
+    for (int k = 0 ; k < s->Stride ; k++)
+        cosine [k] = 2.0 * cos (M_PI * spectral_frequency (s, k)
+                                     / (s->NComponents == 1 ? s->NT : s->NT - 1)) ;
+
+    for (int j = 0 ; j < s->NS ; j++)
+    {
+        int half = (s->NS + 1) / 2 ;
+        side [j] = 2.0 * cos (M_PI * (j < half ? 2 * j : 2 * (j - half) + 1) / s->NS) ;
+    }
+
+    select_kernels ()->ModalResidual (s, cosine, side, b, x, residual) ;
+
+    if (s->Corrected)
+    {
+        size_t total = (size_t) s->NBlock * s->NS * s->Stride ;
+
+        edge_values (s, x, s->Reduced) ;
+        edge_forces (s, s->Reduced, s->Modes2) ;
+        cblas_daxpy ((int) total, -1.0, s->Modes2, 1, residual, 1) ;
+    }
 }
 
 /******************************************************************************/
@@ -1783,6 +2003,7 @@ void spectral_solver_destroy (SpectralSolver_t *s)
     free (s->Lines) ;     free (s->Storage) ;   free (s->Pivot) ;  free (s->PivotStorage) ;
     free (s->Lower) ;     free (s->Upper) ;     free (s->Delta) ;
     free (s->EdgeValue) ; free (s->EdgeForce) ; free (s->Reduced) ;
+    free_model (&s->Model) ;
     free (s->Padded) ;    free (s->Residual) ;  free (s->Modes) ;  free (s->Modes2) ;
     free (s) ;
 }

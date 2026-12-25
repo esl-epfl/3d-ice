@@ -343,35 +343,6 @@ void power_grid_fill
     CellIndex_t row ;
     CellIndex_t column ;
 
-    Capacity_t *tmp = pgrid->CellsCapacities ;
-
-    // NOTE: if the top heatsink is pluggable, there are more elements to fill
-    if (dimensions->NonUniform == 1)
-    {
-        for( Non_uniform_cellListNode_t* i_cell = dimensions->Cell_list.First; i_cell != NULL; i_cell = i_cell->Next)
-        {
-            if (i_cell->Data.layer_info >= dimensions->Grid.NLayers)
-            {
-                break; //don't fill for spreder layer
-            }
-            *tmp++ = get_capacity_non_uniform (tgrid, dimensions, i_cell) ;
-        }
-                
-    }
-    else{
-        for (layer  = first_layer (dimensions) ;
-            layer <= last_layer  (dimensions) ; layer++)
-
-            for (row  = first_row (dimensions) ;
-                row <= last_row  (dimensions) ; row++)
-
-                for (column  = first_column (dimensions) ;
-                    column <= last_column  (dimensions) ; column++)
-
-                    *tmp++ = get_capacity (tgrid, dimensions, layer, row, column) ;
-    }
-
-
     StackElement_t *bmost = stack_element_list_data (stack_element_list_end   (list)) ;
     StackElement_t *tmost = stack_element_list_data (stack_element_list_begin (list)) ;
 
@@ -478,11 +449,6 @@ void power_grid_fill
             else if (pgrid->LayersTypeProfile [pgrid->NLayers - 1] == TDICE_LAYER_SOURCE)
 
                 pgrid->LayersTypeProfile [pgrid->NLayers - 1] = TDICE_LAYER_SOURCE_CONNECTED_TO_SPREADER ;
-            
-            // Add the missing capacities to pgrid->CellsCapacities
-            for(row = 0; row < tmost->TopSink->NRows; row++)
-                for(column = 0; column < tmost->TopSink->NColumns; column++)
-                    *tmp++ = get_spreader_capacity(tmost->TopSink);
         }
         else
         {
@@ -540,6 +506,58 @@ void power_grid_fill
 
 
     }
+}
+
+/******************************************************************************/
+
+void power_grid_fill_capacities
+(
+    PowerGrid_t        *pgrid,
+    ThermalGrid_t      *tgrid,
+    Dimensions_t       *dimensions
+)
+{
+    CellIndex_t layer ;
+    CellIndex_t row ;
+    CellIndex_t column ;
+
+    Capacity_t *tmp = pgrid->CellsCapacities ;
+
+    // NOTE: if the top heatsink is pluggable, there are more elements to fill
+    if (dimensions->NonUniform == 1)
+    {
+        for( Non_uniform_cellListNode_t* i_cell = dimensions->Cell_list.First; i_cell != NULL; i_cell = i_cell->Next)
+        {
+            if (i_cell->Data.layer_info >= dimensions->Grid.NLayers)
+            {
+                break; //don't fill for spreder layer
+            }
+            *tmp++ = get_capacity_non_uniform (tgrid, dimensions, i_cell) ;
+        }
+                
+    }
+    else{
+        for (layer  = first_layer (dimensions) ;
+            layer <= last_layer  (dimensions) ; layer++)
+
+            for (row  = first_row (dimensions) ;
+                row <= last_row  (dimensions) ; row++)
+
+                for (column  = first_column (dimensions) ;
+                    column <= last_column  (dimensions) ; column++)
+
+                    *tmp++ = get_capacity (tgrid, dimensions, layer, row, column) ;
+    }
+
+    HeatSink_t *sink = pgrid->TopHeatSink ;
+
+    if (sink != NULL && sink->SinkModel == TDICE_HEATSINK_TOP_PLUGGABLE)
+
+        for (row = 0 ; row < sink->NRows ; row++)
+
+            for (column = 0 ; column < sink->NColumns ; column++)
+
+                *tmp++ = get_spreader_capacity (sink) ;
 }
 
 /******************************************************************************/

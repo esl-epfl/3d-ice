@@ -42,6 +42,7 @@
 
 #include "stack_description.h"
 #include "thermal_data.h"
+#include "observer.h"
 #include "output.h"
 #include "analysis.h"
 
@@ -140,10 +141,17 @@ int main(int argc, char** argv)
 
     thermal_data_init (&tdata) ;
 
-    error = thermal_data_build
+    // If possible simulate only what is needed by the outputs
 
-        (&tdata, &stkd.StackElements, stkd.Dimensions, &analysis, &stkd.Materials) ;
+    Observer_t *observer = observer_create
 
+        (&tdata, &stkd.StackElements, stkd.Dimensions, &analysis, &output) ;
+
+    if (observer == NULL)
+
+        error = thermal_data_build
+
+            (&tdata, &stkd.StackElements, stkd.Dimensions, &analysis, &stkd.Materials) ;
 
     if (error != TDICE_SUCCESS)
     {
@@ -160,7 +168,10 @@ int main(int argc, char** argv)
 
     do
     {
-        sim_result = emulate (&tdata, stkd.Dimensions, &analysis) ;
+        sim_result = observer != NULL
+
+            ? observer_advance (observer, &tdata, stkd.Dimensions, &analysis)
+            : emulate          (&tdata, stkd.Dimensions, &analysis) ;
 
         // printf("Temperature grid info:\n");
         // for(CellIndex_t i = 0; i < stkd.Dimensions->Grid.NCells; i++)
@@ -241,6 +252,7 @@ int main(int argc, char** argv)
     // free all data
     ////////////////////////////////////////////////////////////////////////////
 
+    observer_destroy          (observer) ;
     thermal_data_destroy      (&tdata) ;
     stack_description_destroy (&stkd) ;
     output_destroy            (&output) ;

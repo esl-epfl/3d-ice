@@ -93,9 +93,11 @@
                   $(3DICE_SOURCES)/material_list.c            \
                   $(3DICE_SOURCES)/material_element.c         \
                   $(3DICE_SOURCES)/material_element_list.c    \
+                  $(3DICE_SOURCES)/modal_stepper.c            \
                   $(3DICE_SOURCES)/network_message.c          \
                   $(3DICE_SOURCES)/network_socket.c           \
                   $(3DICE_SOURCES)/nonuniform_spatial_index.c \
+                  $(3DICE_SOURCES)/observer.c                 \
                   $(3DICE_SOURCES)/output.c                   \
                   $(3DICE_SOURCES)/power_grid.c               \
                   $(3DICE_SOURCES)/powers_queue.c             \
