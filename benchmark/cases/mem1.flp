@@ -1,0 +1,31 @@
+C0 :
+
+  position   150,  100 ;
+  dimension  2600, 5200 ;
+  power values 2.0, 3.0 ;
+
+C1 :
+
+  position   3350,  100 ;
+  dimension  2600, 5200 ;
+  power values 2.0, 3.0 ;
+
+C2 :
+
+
+  position   150, 5300 ;
+  dimension  2600, 5200 ;
+  power values 2.0, 3.0 ;
+
+C3 :
+
+
+  position   3350, 5300 ;
+  dimension  2600, 5200 ;
+  power values 2.0, 3.0 ;
+
+TSVS :
+
+  position     2750, 2300 ;
+  dimension     600, 6000 ;
+  power values 2.0, 3.0 ;

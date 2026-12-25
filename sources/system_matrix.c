@@ -38,6 +38,8 @@
 
 #include <stdlib.h> // For the memory functions malloc/free
 #include <time.h>
+#include <stdlib.h>
+#include <string.h>
 #include "system_matrix.h"
 #include "macros.h"
 
@@ -57,6 +59,10 @@ void system_matrix_init (SystemMatrix_t* sysmatrix)
     sysmatrix->SLUMatrix_U.Store          = NULL ;
 
     sysmatrix->SLU_Info = 0 ;
+
+    sysmatrix->Coordinates = NULL ;
+    sysmatrix->Solver      = NULL ;
+    sysmatrix->ExpectedSolutions = 1 ;
 
     sysmatrix->SLU_MT_Gstat.panel_histo = NULL ;
     sysmatrix->SLU_MT_Gstat.utime       = NULL ;
@@ -424,7 +430,69 @@ Error_t allocate_U_Matrix (SystemMatrix_t *sysmatrix)
 
 /******************************************************************************/
 
-Error_t do_factorization (SystemMatrix_t *sysmatrix)
+void fill_system_matrix_coordinates
+(
+    SystemMatrix_t *sysmatrix,
+    ThermalGrid_t  *thermal_grid,
+    Dimensions_t   *dimensions
+)
+{
+    double (*xyz) [3] = malloc (sizeof (*xyz) * (size_t) sysmatrix->Size) ;
+
+    free (sysmatrix->Coordinates) ;
+    sysmatrix->Coordinates = xyz ;
+
+    if (xyz == NULL)    return ;    // not an error, SuperLU will be used
+
+    CellIndex_t size  = (CellIndex_t) sysmatrix->Size ;
+    CellIndex_t index = 0 ;
+
+    if (dimensions->NonUniform == 1)
+    {
+        for ( ; index < size && index < dimensions->Cell_list.Size ; index++)
+        {
+            Non_uniform_cell_t *cell = &dimensions->Cell_pointer [index]->Data ;
+
+            xyz [index][0] = cell->left_x + cell->length / 2.0 ;
+            xyz [index][1] = cell->left_y + cell->width  / 2.0 ;
+            xyz [index][2] = cell->layer_info ;
+        }
+    }
+    else
+    {
+        CellIndex_t rows    = get_number_of_rows    (dimensions) ;
+        CellIndex_t columns = get_number_of_columns (dimensions) ;
+        CellIndex_t cells   = get_number_of_layers  (dimensions) * rows * columns ;
+
+        for ( ; index < size && index < cells ; index++)
+        {
+            xyz [index][0] = index % columns ;
+            xyz [index][1] = (index / columns) % rows ;
+            xyz [index][2] = index / columns / rows ;
+        }
+
+        HeatSink_t *sink = thermal_grid->TopHeatSink ;
+
+        if (sink != NULL && sink->SinkModel == TDICE_HEATSINK_TOP_PLUGGABLE)
+
+            for ( ; index < size ; index++)
+            {
+                CellIndex_t spreader = index - cells ;
+
+                xyz [index][0] = (double) (spreader % sink->NColumns) - sink->NumColumnsBorder ;
+                xyz [index][1] = (double) (spreader / sink->NColumns) - sink->NumRowsBorder ;
+                xyz [index][2] = get_number_of_layers (dimensions) ;
+            }
+    }
+
+    for ( ; index < size ; index++)
+
+        xyz [index][0] = xyz [index][1] = xyz [index][2] = 0.0 ;
+}
+
+/******************************************************************************/
+
+static Error_t superlu_factorization (SystemMatrix_t *sysmatrix)
 {
     if (sysmatrix->SLU_Options.fact == DOFACT)
     {
@@ -472,8 +540,57 @@ Error_t do_factorization (SystemMatrix_t *sysmatrix)
 
 /******************************************************************************/
 
+static const LUIndex_t *minimum_degree_order (void *context)
+{
+    SystemMatrix_t *sysmatrix = (SystemMatrix_t *) context ;
+
+    get_perm_c
+
+        (sysmatrix->SLU_Options.ColPerm, &sysmatrix->SLUMatrix_A,
+         sysmatrix->SLU_Options.perm_c) ;
+
+    return sysmatrix->SLU_Options.perm_c ;
+}
+
+/******************************************************************************/
+
+Error_t do_factorization (SystemMatrix_t *sysmatrix)
+{
+    const char *solver = getenv ("TDICE_SOLVER") ;
+
+    // Once SuperLU has been used (fact is FACTORED) there is no way back
+
+    if (   sysmatrix->Coordinates != NULL
+        && sysmatrix->SLU_Options.fact == DOFACT
+        && (solver == NULL || strcmp (solver, "superlu") != 0))
+    {
+        if (sysmatrix->Solver == NULL)
+
+            sysmatrix->Solver = direct_solver_create
+
+                (sysmatrix->Size, sysmatrix->ColumnPointers, sysmatrix->RowIndices,
+                 (const double (*)[3]) sysmatrix->Coordinates,
+                 minimum_degree_order, sysmatrix, sysmatrix->ExpectedSolutions) ;
+
+        if (   sysmatrix->Solver != NULL
+            && direct_solver_factorize (sysmatrix->Solver, sysmatrix->Values) == TDICE_SUCCESS)
+
+            return TDICE_SUCCESS ;
+
+        direct_solver_destroy (sysmatrix->Solver) ;
+        sysmatrix->Solver = NULL ;
+    }
+
+    return superlu_factorization (sysmatrix) ;
+}
+
+/******************************************************************************/
+
 void system_matrix_destroy (SystemMatrix_t *sysmatrix)
 {
+    free (sysmatrix->Coordinates) ;
+    direct_solver_destroy (sysmatrix->Solver) ;
+
     free (sysmatrix->ColumnPointers) ;
     free (sysmatrix->RowIndices) ;
     free (sysmatrix->Values) ;
@@ -2342,6 +2459,24 @@ void fill_system_matrix
 
 Error_t solve_sparse_linear_system (SystemMatrix_t *sysmatrix, SuperMatrix *b)
 {
+    if (sysmatrix->Solver != NULL)
+    {
+        double *vector = (double *) ((DNformat *) b->Store)->nzval ;
+
+        if (direct_solver_solve (sysmatrix->Solver, vector) == TDICE_SUCCESS)
+
+            return TDICE_SUCCESS ;
+
+        fprintf (stderr, "Warning: refinement failed, switching to SuperLU\n") ;
+
+        direct_solver_destroy (sysmatrix->Solver) ;
+        sysmatrix->Solver = NULL ;
+
+        if (superlu_factorization (sysmatrix) != TDICE_SUCCESS)
+
+            return TDICE_FAILURE ;
+    }
+
     dgstrs
 
         (sysmatrix->SLU_Options.trans, &sysmatrix->SLUMatrix_L, &sysmatrix->SLUMatrix_U,

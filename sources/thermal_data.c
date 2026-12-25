@@ -1409,6 +1409,14 @@ Error_t thermal_data_build
 
         (&tdata->SM_A, &tdata->ThermalGrid, analysis, dimensions) ;
 
+    fill_system_matrix_coordinates (&tdata->SM_A, &tdata->ThermalGrid, dimensions) ;
+
+    // The length of a transient is not known in advance, assume some slots
+
+    if (analysis->AnalysisType == TDICE_ANALYSIS_TYPE_TRANSIENT)
+
+        tdata->SM_A.ExpectedSolutions = 200 ;
+
     //String_t temp = "Matrix_A.txt" ;
     //system_matrix_print (tdata->SM_A, temp) ;
 
