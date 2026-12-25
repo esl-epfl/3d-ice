@@ -54,6 +54,8 @@ extern "C"
 #include "dimensions.h"
 #include "thermal_grid.h"
 #include "analysis.h"
+#include "direct_solver.h"
+#include "spectral_solver.h"
 
 #include "slu_mt_ddefs.h"
 
@@ -138,6 +140,40 @@ extern "C"
         /*! SuperLU integer to code the result of the SLU routines */
 
         int_t  SLU_Info ;
+
+        /*! Position (x, y, z) of each unknown, used to order the matrix.
+         *  If \c NULL then the system is solved with SuperLU. */
+
+        double (*Coordinates) [3] ;
+
+        /*! Specialized solver used instead of SuperLU, or \c NULL. SuperLU is
+         *  the fallback if this one fails, or if the environment variable
+         *  \c TDICE_SOLVER is set to \c superlu */
+
+        DirectSolver_t *Solver ;
+
+        /*! Solver for uniform grids, tried before the previous one. It is
+         *  \c NULL if the matrix does not have the required structure, or if
+         *  \c TDICE_SOLVER is set to \c multifrontal */
+
+        SpectralSolver_t *Spectral ;
+
+        /*! Simulates a whole slot at once (see \a advance_slot ). It is built
+         *  the first time that it is needed */
+
+        SpectralSolver_t *Propagator ;
+
+        /*! Number of steps of \a Propagator , 0 if not tried yet */
+
+        Quantity_t PropagatorSteps ;
+
+        /*! Size of the grid, 0 if the unknowns are not on a uniform grid */
+
+        CellIndex_t GridLayers, GridRows, GridColumns ;
+
+        /*! Estimate of the number of systems to solve with the same matrix */
+
+        int ExpectedSolutions ;
 
     } ;
 
@@ -250,6 +286,47 @@ extern "C"
      */
 
     Error_t do_factorization (SystemMatrix_t *sysmatrix) ;
+
+
+
+    /*! Stores the position of the cells corresponding to each unknown
+     *
+     *  This is optional, see SystemMatrix_t::Coordinates
+     *
+     * \param sysmatrix    pointer to the system matrix, already built
+     * \param thermal_grid pointer to the thermal grid
+     * \param dimensions   pointer to the structure storing the dimensions
+     */
+
+    void fill_system_matrix_coordinates
+    (
+        SystemMatrix_t *sysmatrix,
+        ThermalGrid_t  *thermal_grid,
+        Dimensions_t   *dimensions
+    ) ;
+
+
+
+    /*! Simulates \a steps time steps with constant sources at once
+     *
+     * \param sysmatrix    address of the system matrix (factorized)
+     * \param sources      heat sources
+     * \param rates        capacity of each cell divided by the step time
+     * \param temperatures temperatures to update
+     * \param steps        number of steps
+     *
+     * \return \c TDICE_FAILURE if it is not possible with this matrix. In this
+     *         case \a temperatures is not modified
+     */
+
+    Error_t advance_slot
+    (
+        SystemMatrix_t *sysmatrix,
+        const double   *sources,
+        const double   *rates,
+        double         *temperatures,
+        Quantity_t      steps
+    ) ;
 
 
 

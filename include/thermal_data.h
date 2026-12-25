@@ -101,6 +101,14 @@ extern "C"
         /*! SuperLU vector B (wrapper around the Temperatures array) */
 
         SuperMatrix SLUMatrix_B ;
+
+        /*! Capacity of each cell divided by the step time (transient only) */
+
+        double *CapacityRates ;
+
+        /*! Step time used to compute \a CapacityRates */
+
+        Time_t RatesStepTime ;
     } ;
 
 

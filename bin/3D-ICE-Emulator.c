@@ -93,7 +93,10 @@ int main(int argc, char** argv)
 
     if (analysis.AnalysisType == TDICE_ANALYSIS_TYPE_TRANSIENT)
 
-        emulate = &emulate_step ;
+        // Without outputs at every step a whole slot can be simulated at once
+
+        emulate = inspection_point_list_begin (&output.InspectionPointListStep) == NULL
+                  ? &emulate_slot : &emulate_step ;
 
     else if (analysis.AnalysisType == TDICE_ANALYSIS_TYPE_STEADY)
 
