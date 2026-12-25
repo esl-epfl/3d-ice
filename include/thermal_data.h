@@ -238,10 +238,27 @@ extern "C"
         MaterialList_t     *materials
     ) ;
 
-    /*! Last part of \a thermal_data_build : fills and factorizes the matrix
+    /*! First part of \a thermal_data_build : everything but the factorization of
+     *  the system matrix. The parameters are the same
+     *
+     * \return \c TDICE_FAILURE if the memory allocation fails
+     * \return \c TDICE_SUCCESS otherwise
+     */
+
+    Error_t thermal_data_assemble
+    (
+        ThermalData_t      *tdata,
+        StackElementList_t *list,
+        Dimensions_t       *dimensions,
+        Analysis_t         *analysis,
+        MaterialList_t     *materials
+    ) ;
+
+    /*! Last part of \a thermal_data_build : factorizes the matrix, that is filled
+     *  if it does not exist yet
      *
      * \param tdata      the address of the ThermalData, after
-     *                   \a thermal_data_prepare
+     *                   \a thermal_data_prepare or \a thermal_data_assemble
      * \param dimensions the dimensions of the IC
      * \param analysis   the address of the Analysis structure
      *
@@ -290,6 +307,15 @@ extern "C"
     void reset_thermal_state (ThermalData_t *tdata, Analysis_t *analysis) ;
 
 
+
+    /*! Simulates a time step with the sources of the last one
+     *
+     *  Unlike \a emulate_step it does not read new power values
+     */
+
+    SimResult_t advance_step
+
+        (ThermalData_t *tdata, Dimensions_t *dimensions, Analysis_t *analysis) ;
 
     /*! Simulates a time step
      *

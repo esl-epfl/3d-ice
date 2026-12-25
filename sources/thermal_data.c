@@ -1387,7 +1387,8 @@ Error_t thermal_data_factorize
     Analysis_t    *analysis
 )
 {
-    if (assemble_matrix (tdata, dimensions, analysis) == TDICE_FAILURE)
+    if (   tdata->SM_A.ColumnPointers == NULL
+        && assemble_matrix (tdata, dimensions, analysis) == TDICE_FAILURE)
 
         return TDICE_FAILURE ;
 
@@ -1396,7 +1397,7 @@ Error_t thermal_data_factorize
 
 /******************************************************************************/
 
-Error_t thermal_data_build
+Error_t thermal_data_assemble
 (
     ThermalData_t      *tdata,
     StackElementList_t *stack_elements_list,
@@ -1406,10 +1407,6 @@ Error_t thermal_data_build
 )
 {
     Error_t result ;
-
-    /// Present time consumption
-    struct timespec start, node1, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
 
     set_openblas_threads () ;
     set_parallel_cores(analysis->NumOfCores);
@@ -1473,7 +1470,27 @@ Error_t thermal_data_build
     //test for time
     // clock_t Time2 = clock() ;
 
-    result = assemble_matrix (tdata, dimensions, analysis) ;
+    return assemble_matrix (tdata, dimensions, analysis) ;
+}
+
+/******************************************************************************/
+
+Error_t thermal_data_build
+(
+    ThermalData_t      *tdata,
+    StackElementList_t *stack_elements_list,
+    Dimensions_t       *dimensions,
+    Analysis_t         *analysis,
+    MaterialList_t     *materials
+)
+{
+    /// Present time consumption
+    struct timespec start, node1, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    Error_t result = thermal_data_assemble
+
+        (tdata, stack_elements_list, dimensions, analysis, materials) ;
 
     if (result == TDICE_FAILURE)
 
@@ -1686,7 +1703,7 @@ Error_t pluggable_heatsink(ThermalData_t *tdata, Dimensions_t *dimensions)
 
 /* Simulates a step with the current sources */
 
-static SimResult_t advance_step
+SimResult_t advance_step
 (
     ThermalData_t  *tdata,
     Dimensions_t   *dimensions,

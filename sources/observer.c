@@ -43,6 +43,7 @@
 #include <time.h>
 
 #include "observer.h"
+#include "equilibrium_solver.h"
 #include "modal_stepper.h"
 #include "spectral_internal.h"
 #include "macros.h"
@@ -51,8 +52,28 @@
 
 #define STRUCTURE_TOLERANCE 1e-11
 
+/* Average temperature of a floorplan element of a non-uniform grid */
+
+typedef struct
+{
+    CellIndex_t First, Last ;           /* cells of the element */
+    double     *Weights ;               /* effect of the net heat of each cell */
+
+} Average_t ;
+
 struct Observer_t
 {
+    /* Non-uniform grids: slots that end in the steady state */
+
+    EquilibriumSolver_t *Equilibrium ;
+
+    int             Averages ;          /* 0 if all the temperatures are found */
+    Average_t      *Average ;
+    double         *Heat ;              /* net heat of each cell at Initial */
+    double         *Rise ;              /* temperatures - Initial */
+
+    /* Uniform grids */
+
     ModalStepper_t *Stepper ;
 
     CellIndex_t     Layers, Area ;      /* number of layers, cells in a layer */
@@ -310,8 +331,15 @@ void observer_destroy (Observer_t *o)
     if (o == NULL)    return ;
 
     modal_stepper_destroy (o->Stepper) ;
+    equilibrium_solver_destroy (o->Equilibrium) ;
 
     for (int i = 0 ; i < 3 ; i++)    free (o->Wanted [i]) ;
+
+    for (int i = 0 ; i < o->Averages ; i++)    free (o->Average [i].Weights) ;
+
+    free (o->Average) ;
+    free (o->Heat) ;
+    free (o->Rise) ;
 
     free (o->Profile) ;
     free (o->Previous) ;
@@ -396,7 +424,10 @@ static Error_t build
     return o->Stepper != NULL ? TDICE_SUCCESS : TDICE_FAILURE ;
 }
 
-Observer_t *observer_create
+/* Uniform grids. If the method cannot be used the result is NULL, and tdata is
+ * as before */
+
+static Observer_t *observe_uniform
 (
     ThermalData_t      *tdata,
     StackElementList_t *list,
@@ -405,11 +436,6 @@ Observer_t *observer_create
     Output_t           *output
 )
 {
-    struct timespec start, end ;
-    clock_gettime (CLOCK_MONOTONIC, &start) ;
-
-    if (dimensions->NonUniform == 1 || getenv ("TDICE_SOLVER") != NULL)    return NULL ;
-
     if (   get_number_of_rows (dimensions) < 4u || get_number_of_columns (dimensions) < 4u
         || (analysis->AnalysisType == TDICE_ANALYSIS_TYPE_TRANSIENT && analysis->CurrentTime != 0u))
 
@@ -442,17 +468,206 @@ Observer_t *observer_create
         o = NULL ;
     }
 
-    if (o == NULL)
+    if (o == NULL)    thermal_data_destroy (tdata) ;
+
+    return o ;
+}
+
+/******************************************************************************/
+
+/* The average temperature c'x of some cells is linear in the net heat b:
+ *
+ *    G x = b      c'x = w'b      G w = c      (G is symmetric)
+ *
+ * so one solution, w, gives the average for all the slots. It is used if all the
+ * outputs are averages, and if they are less than the slots. */
+
+static void find_averages (Observer_t *o, Output_t *output, size_t size)
+{
+    InspectionPointList_t *lists [2] = {&output->InspectionPointListSlot, &output->InspectionPointListFinal} ;
+    InspectionPointListNode_t *node ;
+    Quantity_t slots = UINT32_MAX ;
+    int count = 0, points = 0 ;
+
+    for (int i = 0 ; i < 2 ; i++)
+
+        for (node = inspection_point_list_begin (lists [i]) ; node != NULL ; node = inspection_point_list_next (node))
+
+            points++ ;
+
+    Average_t *average = (Average_t *) calloc ((size_t) points + 1u, sizeof (Average_t)) ;
+    double    *cells   = (double *) malloc (sizeof (double) * size) ;
+    int        usable  = average != NULL && cells != NULL ;
+
+    for (int i = 0 ; i < 2 ; i++)
+
+        for (node  = inspection_point_list_begin (lists [i]) ;
+             node != NULL && usable ;
+             node  = inspection_point_list_next (node))
+        {
+            InspectionPoint_t *point = inspection_point_list_data (node) ;
+
+            if (point->OType == TDICE_OUTPUT_TYPE_PMAP)    continue ;
+
+            if (   point->OType    != TDICE_OUTPUT_TYPE_TFLPEL
+                || point->Quantity != TDICE_OUTPUT_QUANTITY_AVERAGE
+                || point->FloorplanElement->ICElements.Size != 1u
+                || point->FloorplanElement->PowerValues == NULL)
+            {
+                usable = 0 ;
+                break ;
+            }
+
+            ICElement_t *element = &point->FloorplanElement->ICElements.First->Data ;
+
+            int known = 0 ;
+
+            for (int k = 0 ; k < count ; k++)    known |= average [k].First == element->Index_start ;
+
+            if (known)    continue ;
+
+            average [count].First = element->Index_start ;
+            average [count].Last  = element->Index_end ;
+            count++ ;
+
+            slots = MIN (slots, point->FloorplanElement->PowerValues->Size) ;
+        }
+
+    usable = usable && count > 0 && (Quantity_t) count < slots ;
+
+    for (int k = 0 ; k < count && usable ; k++)
     {
-        thermal_data_destroy (tdata) ;
+        Average_t *a = average + k ;
+
+        usable = 0 ;
+
+        if (   a->Last < a->First || a->Last >= size
+            || (a->Weights = (double *) malloc (sizeof (double) * size)) == NULL)
+
+            break ;
+
+        for (size_t i = 0 ; i < size ; i++)
+
+            cells [i] = i >= a->First && i <= a->Last ? 1.0 / (double) (a->Last - a->First + 1u) : 0.0 ;
+
+        usable = equilibrium_solver_solve (o->Equilibrium, cells, a->Weights) == TDICE_SUCCESS ;
+    }
+
+    free (cells) ;
+
+    if (usable)
+    {
+        o->Average  = average ;
+        o->Averages = count ;
+        return ;
+    }
+
+    for (int k = 0 ; k < count ; k++)    free (average [k].Weights) ;
+
+    free (average) ;
+}
+
+/* Non-uniform grids, after tdata has been assembled. The result is NULL if the
+ * time steps are needed */
+
+static Observer_t *observe_non_uniform (ThermalData_t *tdata, Analysis_t *analysis, Output_t *output)
+{
+    int transient = analysis->AnalysisType == TDICE_ANALYSIS_TYPE_TRANSIENT ;
+    HeatSink_t *sink = tdata->ThermalGrid.TopHeatSink ;
+
+    if (   (sink != NULL && sink->SinkModel == TDICE_HEATSINK_TOP_PLUGGABLE)
+        || (transient && inspection_point_list_begin (&output->InspectionPointListStep) != NULL)
+        || (transient && slot_completed (analysis) == false))
+
         return NULL ;
+
+    size_t size = tdata->Size ;
+
+    Observer_t *o     = (Observer_t *) calloc (1u, sizeof (Observer_t)) ;
+    double     *rates = (double *)     calloc (size, sizeof (double)) ;
+
+    if (o != NULL && rates != NULL)
+    {
+        for (size_t i = 0 ; i < size && transient ; i++)
+
+            rates [i] = tdata->PowerGrid.CellsCapacities [i] / analysis->StepTime ;
+
+        o->Initial     = analysis->InitialTemperature ;
+        o->Heat        = (double *) malloc (sizeof (double) * size) ;
+        o->Rise        = (double *) malloc (sizeof (double) * size) ;
+        o->Equilibrium = equilibrium_solver_create
+
+            (tdata->Size, tdata->SM_A.ColumnPointers, tdata->SM_A.RowIndices, tdata->SM_A.Values,
+             rates, transient ? analysis->SlotLength : 0u) ;
+    }
+
+    free (rates) ;
+
+    if (o == NULL || o->Heat == NULL || o->Rise == NULL || o->Equilibrium == NULL)
+    {
+        observer_destroy (o) ;
+        return NULL ;
+    }
+
+    if (transient)    find_averages (o, output, size) ;
+
+    return o ;
+}
+
+/******************************************************************************/
+
+Error_t observer_create
+(
+    Observer_t        **observer,
+    ThermalData_t      *tdata,
+    StackElementList_t *list,
+    Dimensions_t       *dimensions,
+    Analysis_t         *analysis,
+    MaterialList_t     *materials,
+    Output_t           *output
+)
+{
+    struct timespec start, end ;
+    clock_gettime (CLOCK_MONOTONIC, &start) ;
+
+    *observer = NULL ;
+
+    if (getenv ("TDICE_SOLVER") != NULL)
+
+        return thermal_data_build (tdata, list, dimensions, analysis, materials) ;
+
+    if (dimensions->NonUniform == 1)
+    {
+        if (thermal_data_assemble (tdata, list, dimensions, analysis, materials) != TDICE_SUCCESS)
+
+            return TDICE_FAILURE ;
+
+        *observer = observe_non_uniform (tdata, analysis, output) ;
+
+        if (*observer == NULL)
+        {
+            if (thermal_data_factorize (tdata, dimensions, analysis) == TDICE_SUCCESS)
+
+                return TDICE_SUCCESS ;
+
+            thermal_data_destroy (tdata) ;
+            return TDICE_FAILURE ;
+        }
+    }
+    else
+    {
+        *observer = observe_uniform (tdata, list, dimensions, analysis, output) ;
+
+        if (*observer == NULL)
+
+            return thermal_data_build (tdata, list, dimensions, analysis, materials) ;
     }
 
     clock_gettime (CLOCK_MONOTONIC, &end) ;
     fprintf (stdout, "\nPreparing the simulation of the outputs took %.5f sec\n",
         (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9) ;
 
-    return o ;
+    return TDICE_SUCCESS ;
 }
 
 /******************************************************************************/
@@ -540,6 +755,101 @@ static Error_t store_state (Observer_t *o, Temperature_t *temperatures, int inst
 
 /******************************************************************************/
 
+/* Non-uniform grids: the steady state of a slot */
+
+static Error_t find_equilibrium (Observer_t *o, ThermalData_t *tdata)
+{
+    const double   *losses  = equilibrium_solver_losses (o->Equilibrium) ;
+    const Source_t *sources = tdata->PowerGrid.Sources ;
+
+    size_t size = tdata->Size ;
+
+    for (size_t i = 0 ; i < size ; i++)    o->Heat [i] = sources [i] - losses [i] * o->Initial ;
+
+    if (o->Averages > 0)
+    {
+        for (int k = 0 ; k < o->Averages ; k++)
+        {
+            const Average_t *a = o->Average + k ;
+            double rise = 0.0 ;
+
+            #pragma omp simd reduction (+ : rise)
+            for (size_t i = 0 ; i < size ; i++)    rise += a->Weights [i] * o->Heat [i] ;
+
+            if (!isfinite (rise))    return TDICE_FAILURE ;
+
+            /* The output only reads the average of these cells */
+
+            for (CellIndex_t i = a->First ; i <= a->Last ; i++)
+
+                tdata->Temperatures [i] = o->Initial + rise ;
+        }
+        return TDICE_SUCCESS ;
+    }
+
+    if (equilibrium_solver_solve (o->Equilibrium, o->Heat, o->Rise) != TDICE_SUCCESS)
+
+        return TDICE_FAILURE ;
+
+    for (size_t i = 0 ; i < size ; i++)    if (!isfinite (o->Rise [i]))    return TDICE_FAILURE ;
+
+    for (size_t i = 0 ; i < size ; i++)    tdata->Temperatures [i] = o->Initial + o->Rise [i] ;
+
+    return TDICE_SUCCESS ;
+}
+
+static SimResult_t advance_non_uniform
+    (Observer_t *o, ThermalData_t *tdata, Dimensions_t *dimensions, Analysis_t *analysis)
+{
+    int transient = analysis->AnalysisType == TDICE_ANALYSIS_TYPE_TRANSIENT ;
+
+    if (update_source_vector (&tdata->PowerGrid, dimensions) == TDICE_FAILURE)
+    {
+        if (!transient)
+
+            fprintf (stderr,
+
+                "Warning: no power trace given for steady state simulation\n") ;
+
+        return TDICE_END_OF_SIMULATION ;
+    }
+
+    if (o->Equilibrium != NULL && find_equilibrium (o, tdata) == TDICE_SUCCESS)
+    {
+        if (!transient)    return TDICE_END_OF_SIMULATION ;
+
+        analysis->CurrentTime += analysis->SlotLength ;
+
+        return TDICE_SLOT_DONE ;
+    }
+
+    /* Not accurate enough. All the temperatures are still the ones at the end of
+     * the last slot, because averages never fail with finite sources: from now
+     * on do all the steps */
+
+    if (o->Equilibrium != NULL)
+    {
+        equilibrium_solver_destroy (o->Equilibrium) ;
+        o->Equilibrium = NULL ;
+
+        if (o->Averages > 0 || thermal_data_factorize (tdata, dimensions, analysis) != TDICE_SUCCESS)
+
+            return TDICE_SOLVER_ERROR ;
+    }
+
+    if (!transient)    return solve_steady_state (tdata, dimensions) ;
+
+    SimResult_t result ;
+
+    do    result = advance_step (tdata, dimensions, analysis) ;
+
+    while (result == TDICE_STEP_DONE) ;
+
+    return result ;
+}
+
+/******************************************************************************/
+
 SimResult_t observer_advance
 (
     Observer_t    *o,
@@ -548,6 +858,10 @@ SimResult_t observer_advance
     Analysis_t    *analysis
 )
 {
+    if (dimensions->NonUniform == 1)
+
+        return advance_non_uniform (o, tdata, dimensions, analysis) ;
+
     if (analysis->AnalysisType == TDICE_ANALYSIS_TYPE_STEADY)
     {
         if (update_source_vector (&tdata->PowerGrid, dimensions) == TDICE_FAILURE)

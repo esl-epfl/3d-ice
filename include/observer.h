@@ -52,6 +52,10 @@
  *  temperatures (see modal_stepper.h). The matrix of the whole grid is not
  *  assembled: its coefficients come from the matrix of a small grid with the
  *  same layers.
+ *
+ *  In non-uniform grids the time steps are skipped if every slot is proved to
+ *  end in the steady state (see equilibrium_solver.h). The averages of a few
+ *  floorplan elements only need one linear system each for all the slots.
  */
 
 #ifdef __cplusplus
@@ -76,22 +80,29 @@ extern "C"
      *
      * It is used in place of \a thermal_data_build
      *
+     * \param observer   the state of the simulation, or \c NULL if this method
+     *                   cannot be used. In this case \a tdata is the one of
+     *                   \a thermal_data_build : go on with \a emulate_step ,
+     *                   \a emulate_slot , or \a emulate_steady
      * \param tdata      thermal data, initialized but not built
      * \param list       the list of stack elements
      * \param dimensions the dimensions of the IC
      * \param analysis   the type of analysis
+     * \param materials  the list of materials
      * \param output     the outputs to simulate
      *
-     * \return \c NULL if this method cannot be used. In this case \a tdata is
-     *         again as after \a thermal_data_init .
+     * \return \c TDICE_FAILURE if \a tdata cannot be built
+     * \return \c TDICE_SUCCESS otherwise
      */
 
-    Observer_t *observer_create
+    Error_t observer_create
     (
+        Observer_t        **observer,
         ThermalData_t      *tdata,
         StackElementList_t *list,
         Dimensions_t       *dimensions,
         Analysis_t         *analysis,
+        MaterialList_t     *materials,
         Output_t           *output
     ) ;
 

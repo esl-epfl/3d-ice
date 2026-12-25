@@ -143,15 +143,11 @@ int main(int argc, char** argv)
 
     // If possible simulate only what is needed by the outputs
 
-    Observer_t *observer = observer_create
+    Observer_t *observer ;
 
-        (&tdata, &stkd.StackElements, stkd.Dimensions, &analysis, &output) ;
+    error = observer_create
 
-    if (observer == NULL)
-
-        error = thermal_data_build
-
-            (&tdata, &stkd.StackElements, stkd.Dimensions, &analysis, &stkd.Materials) ;
+        (&observer, &tdata, &stkd.StackElements, stkd.Dimensions, &analysis, &stkd.Materials, &output) ;
 
     if (error != TDICE_SUCCESS)
     {

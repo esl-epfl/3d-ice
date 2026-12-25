@@ -76,6 +76,7 @@
                   $(3DICE_SOURCES)/die_list.c                 \
                   $(3DICE_SOURCES)/dimensions.c               \
                   $(3DICE_SOURCES)/direct_solver.c            \
+                  $(3DICE_SOURCES)/equilibrium_solver.c       \
                   $(3DICE_SOURCES)/floorplan_element.c        \
                   $(3DICE_SOURCES)/floorplan_element_list.c   \
                   $(3DICE_SOURCES)/floorplan_file_parser.c    \
