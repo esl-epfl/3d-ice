@@ -731,6 +731,42 @@ static int compare(const void* p1, const void* p2) {
 
 /******************************************************************************/
 
+/* Sorts the entries {row, column, value} by column, and by row in every column:
+ * two stable counting sorts, first by row and then by column */
+
+static Error_t sort_entries (ChipDimension_t (*entries) [3], size_t count, size_t cells)
+{
+    ChipDimension_t (*sorted) [3] = malloc (sizeof (*sorted) * (count + 1u)) ;
+    size_t *position = (size_t *) malloc (sizeof (size_t) * (cells + 1u)) ;
+
+    if (sorted == NULL || position == NULL)
+    {
+        free (sorted) ;
+        free (position) ;
+        return TDICE_FAILURE ;
+    }
+
+    for (int key = 0 ; key < 2 ; key++)
+    {
+        ChipDimension_t (*from) [3] = key == 0 ? entries : sorted ;
+        ChipDimension_t (*to)   [3] = key == 0 ? sorted  : entries ;
+
+        memset (position, 0, sizeof (size_t) * (cells + 1u)) ;
+
+        for (size_t i = 0 ; i < count ; i++)    position [(size_t) from [i][key] + 1u]++ ;
+
+        for (size_t i = 0 ; i < cells ; i++)    position [i + 1u] += position [i] ;
+
+        for (size_t i = 0 ; i < count ; i++)
+
+            memcpy (to [position [(size_t) from [i][key]]++], from [i], sizeof (*from)) ;
+    }
+
+    free (sorted) ;
+    free (position) ;
+    return TDICE_SUCCESS ;
+}
+
 static SystemMatrix_t add_solid_column_non_uniform
 (
     SystemMatrix_t  sysmatrix,
@@ -901,7 +937,9 @@ static SystemMatrix_t add_solid_column_non_uniform
 //         ( (double)clock() - Time2_2 ) / CLOCKS_PER_SEC ) ;
 //     clock_t Time2_3 = clock() ;
 
-    qsort(matrix_tmp, dimensions->Grid.NConnections, sizeof matrix_tmp[0],compare);
+    if (sort_entries (matrix_tmp, dimensions->Grid.NConnections, dimensions->Grid.NCells) != TDICE_SUCCESS)
+
+        qsort(matrix_tmp, dimensions->Grid.NConnections, sizeof matrix_tmp[0],compare);
     
     // //test for time
     // fprintf (stdout, "  (2.4) sort took %.5f sec\n",

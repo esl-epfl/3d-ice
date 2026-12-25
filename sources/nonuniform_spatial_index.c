@@ -14,6 +14,7 @@ typedef struct SpatialNode_t
     uint32_t First; /* First cell in a leaf, left child in an internal node. */
     uint32_t Count; /* Zero for internal nodes. */
     uint32_t Right;
+    CellIndex_t LastId; /* Greatest id in the node. */
 } SpatialNode_t;
 
 struct NonuniformSpatialIndex_t
@@ -141,9 +142,11 @@ static uint32_t build_node
     double low[2], high[2];
     for (unsigned axis = 0; axis < 2u; axis++)
         low[axis] = high[axis] = center (index, index->Ids[begin], axis);
+    node->LastId = index->Ids[begin];
     for (uint32_t i = begin + 1u; i < end; i++)
     {
         const ChipDimension_t *box = index->Positions[index->Ids[i]];
+        if (index->Ids[i] > node->LastId) node->LastId = index->Ids[i];
         for (unsigned axis = 0; axis < 2u; axis++)
         {
             if (box[axis] < node->Box[axis]) node->Box[axis] = box[axis];
@@ -300,7 +303,7 @@ static bool query_node
 {
     const SpatialNode_t *node = &index->Nodes[node_id];
     if (stats != NULL) stats->NodesVisited++;
-    if (!intersects (node->Box, box)) return true;
+    if (node->LastId < minimum_id || !intersects (node->Box, box)) return true;
     if (node->Count == 0u)
         return query_node (index, node->First, box, minimum_id, candidates, stats)
             && query_node (index, node->Right, box, minimum_id, candidates, stats);
@@ -346,7 +349,18 @@ bool nonuniform_spatial_query
         candidates->Size = 0u;
         return false;
     }
-    if (candidates->Size > 1u)
+    if (candidates->Size <= 32u)
+    {
+        CellIndex_t *ids = candidates->Values;
+        for (size_t i = 1u; i < candidates->Size; i++)
+        {
+            CellIndex_t id = ids[i];
+            size_t j = i;
+            for ( ; j > 0u && ids[j - 1u] > id; j--) ids[j] = ids[j - 1u];
+            ids[j] = id;
+        }
+    }
+    else
         qsort (candidates->Values, candidates->Size,
                sizeof(*candidates->Values), compare_ids);
     return true;
